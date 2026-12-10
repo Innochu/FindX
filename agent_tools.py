@@ -11,6 +11,7 @@ from anthropic import beta_tool
 
 import api_football
 import elo
+import odds_api
 from harness import df
 from team_names import resolve_api_id, resolve_db_name
 
@@ -81,27 +82,25 @@ def get_market_odds(home_team: str, away_team: str, fixture_date: str) -> str:
         away_team: Away team name.
         fixture_date: Fixture date as YYYY-MM-DD.
     """
-    h_id, a_id = resolve_api_id(home_team), resolve_api_id(away_team)
-    if not resolve_db_name(home_team):
+    h, a = resolve_db_name(home_team), resolve_db_name(away_team)
+    if not h:
         return _unknown_team(home_team)
-    if not resolve_db_name(away_team):
+    if not a:
         return _unknown_team(away_team)
-    if h_id is None or a_id is None:
-        return json.dumps({"error": "API-Football team ids not filled in team_names.py yet "
-                                    "(run: python api_football.py teams)."})
     try:
         date = dt.date.fromisoformat(fixture_date)
-        fx = api_football.find_fixture(h_id, a_id, date)
-        if not fx:
-            return json.dumps({"note": f"No {home_team} vs {away_team} fixture found on {fixture_date}."})
-        rows = api_football.get_match_winner_odds(fx["fixture_id"])
-    except (api_football.ApiFootballError, ValueError) as e:
+        match = odds_api.find_match_odds(h, a, date)
+    except (odds_api.OddsApiError, ValueError) as e:
         return json.dumps({"error": str(e)})
-    if not rows:
-        return json.dumps({"fixture_id": fx["fixture_id"], "note": "Odds not yet available for this fixture."})
-    (ph, pd_, pa), n = _devig(rows)
-    return json.dumps({"fixture_id": fx["fixture_id"], "kickoff": fx["kickoff"],
-                       "bookmaker_count": n, "p_home": ph, "p_draw": pd_, "p_away": pa})
+    if match is None:
+        return json.dumps({"note": f"No upcoming {home_team} (home) vs {away_team} (away) fixture "
+                                   f"listed near {fixture_date}. It may not exist, may already be "
+                                   "played, or may be too far ahead for bookmakers to have posted."})
+    if not match["odds"]:
+        return json.dumps({"kickoff": match["kickoff"], "note": "Fixture listed but no odds posted yet."})
+    (ph, pd_, pa), n = _devig(match["odds"])
+    return json.dumps({"kickoff": match["kickoff"], "bookmaker_count": n,
+                       "p_home": ph, "p_draw": pd_, "p_away": pa})
 
 
 @beta_tool
@@ -119,14 +118,15 @@ def get_team_news(home_team: str, away_team: str, fixture_date: str) -> str:
     if not resolve_db_name(away_team):
         return _unknown_team(away_team)
     if h_id is None or a_id is None:
-        return json.dumps({"error": "API-Football team ids not filled in team_names.py yet."})
+        return json.dumps({"note": "Injury/team-news data is not available (no injury data source "
+                                   "is configured). Do not assume the squads are fully fit."})
     try:
         fx = api_football.find_fixture(h_id, a_id, dt.date.fromisoformat(fixture_date))
         if not fx:
             return json.dumps({"note": f"No fixture found on {fixture_date}; cannot look up injuries."})
         rows = api_football.get_fixture_injuries(fx["fixture_id"])
     except (api_football.ApiFootballError, ValueError) as e:
-        return json.dumps({"error": str(e)})
+        return json.dumps({"note": f"Injury data unavailable: {e}. Do not assume the squads are fully fit."})
     out = {home_team: [], away_team: []}
     for r in rows:
         side = home_team if r["team_id"] == h_id else away_team

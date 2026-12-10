@@ -13,6 +13,7 @@ import datetime as dt
 import json
 import os
 import sys
+from typing import Literal
 
 import anthropic
 from dotenv import load_dotenv
@@ -43,7 +44,7 @@ class Prediction(BaseModel):
     home_win_prob: float
     draw_prob: float
     away_win_prob: float
-    confidence: str  # "low" | "medium" | "high"
+    confidence: Literal["low", "medium", "high"]
     key_factors: list[str]
     rationale: str
     caveats: str
@@ -106,7 +107,10 @@ def finalize(client, home, away, date, research):
         messages=[{"role": "user", "content":
                    f"Fixture: {home} (home) vs {away} (away) on {date}.\n\n"
                    f"Research gathered:\n{research}\n\n"
-                   "Give the final prediction. The three probabilities must sum to 1."}],
+                   "Give the final prediction. The three probabilities must sum to 1. "
+                   "Write the rationale and caveats as a standalone explanation for a "
+                   "reader who has not seen the research log: do not refer to drafts, "
+                   "earlier summaries, corrections or 'the log'."}],
         output_format=Prediction,
     )
     if resp.stop_reason == "refusal":
@@ -151,6 +155,11 @@ def show(home, away, date, pred, results):
 
 
 def main():
+    # Model text contains characters (en dashes etc.) that the Windows console's
+    # legacy code page can't print.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--home", required=True)
     ap.add_argument("--away", required=True)
