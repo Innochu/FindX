@@ -13,6 +13,8 @@ df = con.execute("""
     ORDER BY Date
 """).df()
 
+con.close()  # df is all anyone needs; don't keep football.db locked for writers
+
 # label: 1 if home win, else 0
 df["home_win"] = (df["FTR"] == "H").astype(int)
 

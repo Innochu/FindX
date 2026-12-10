@@ -1,0 +1,30 @@
+# Sites the agent may search for team news (injuries, suspensions, line-ups).
+# One domain per line; lines starting with # are ignored.
+# Delete every domain to let the agent search the whole web (less reliable).
+# Rule of thumb: keep reputable outlets and official club sites; avoid rumour sites.
+
+skysports.com
+premierleague.com
+espn.com
+premierinjuries.com
+
+# Blocked: these outlets refuse Anthropic's crawler, so the search API rejects them:
+# bbc.co.uk, theguardian.com, telegraph.co.uk, independent.co.uk
+
+# Official club sites
+arsenal.com
+avfc.co.uk
+afcb.co.uk
+brentfordfc.com
+brightonandhovealbion.com
+chelseafc.com
+cpfc.co.uk
+evertonfc.com
+fulhamfc.com
+leedsunited.com
+liverpoolfc.com
+mancity.com
+manutd.com
+nufc.co.uk
+nottinghamforest.co.uk
+tottenhamhotspur.com
