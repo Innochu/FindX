@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS predictions (
     mkt_home REAL, mkt_draw REAL, mkt_away REAL,
     elo_home REAL, elo_draw REAL, elo_away REAL,
     key_factors TEXT, team_news TEXT, rationale TEXT, caveats TEXT, sources TEXT,
-    outcome TEXT, home_goals INTEGER, away_goals INTEGER, settled_at TEXT
+    outcome TEXT, home_goals INTEGER, away_goals INTEGER, settled_at TEXT,
+    result_source TEXT
 )
 """
 
@@ -46,6 +47,9 @@ def _conn():
     c = sqlite3.connect(DB)
     c.row_factory = sqlite3.Row
     c.execute(SCHEMA)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(predictions)")]
+    if "result_source" not in cols:  # databases created before this column existed
+        c.execute("ALTER TABLE predictions ADD COLUMN result_source TEXT")
     return c
 
 
@@ -114,31 +118,98 @@ def _match_results():
         con.close()
 
 
-def settle() -> int:
-    """Fill in outcomes for saved predictions whose match is now in football.db."""
+ESPN_URL = "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard"
+
+
+def _outcome(hg: int, ag: int) -> str:
+    return "H" if hg > ag else "A" if hg < ag else "D"
+
+
+def fetch_espn_results(days) -> list:
+    """
+    Finished Premier League matches on the given dates from ESPN's public (unofficial)
+    scoreboard feed, one request per date (the feed rejects date ranges). Only matches
+    marked full time are returned.
+    """
+    from team_names import resolve_db_name
+    out = []
+    for day in sorted(set(days)):
+        url = f"{ESPN_URL}?dates={day:%Y%m%d}"
+        with urllib.request.urlopen(url, timeout=20) as r:
+            data = json.loads(r.read())
+        for ev in data.get("events", []):
+            comp = ev["competitions"][0]
+            if not comp["status"]["type"].get("completed"):
+                continue
+            side = {c["homeAway"]: c for c in comp["competitors"]}
+            h = resolve_db_name(side["home"]["team"]["displayName"])
+            a = resolve_db_name(side["away"]["team"]["displayName"])
+            if not (h and a):
+                continue
+            out.append({"date": ev["date"][:10], "home": h, "away": a,
+                        "hg": int(side["home"]["score"]), "ag": int(side["away"]["score"])})
+    return out
+
+
+def _apply(c, row_id, hg, ag, source):
+    c.execute("UPDATE predictions SET outcome=?, home_goals=?, away_goals=?, settled_at=?, "
+              "result_source=? WHERE id=?",
+              (_outcome(hg, ag), hg, ag, dt.datetime.now().isoformat(timespec="seconds"),
+               source, row_id))
+
+
+def settle() -> dict:
+    """
+    Settle predictions in two passes. football-data.co.uk (authoritative, but updated
+    with a delay) goes first and also overwrites any result an earlier ESPN fallback
+    recorded. Remaining unsettled predictions whose match date has passed are then
+    checked against ESPN. Returns counts and any problem with the fallback.
+    """
+    counts = {"football-data": 0, "espn": 0, "fallback_error": None}
     res = _match_results()
-    lookup = {(r.HomeTeam, r.AwayTeam): [] for r in res.itertuples()}
+    lookup = {}
     for r in res.itertuples():
-        lookup[(r.HomeTeam, r.AwayTeam)].append(r)
-    n = 0
+        lookup.setdefault((r.HomeTeam, r.AwayTeam), []).append(r)
     with _conn() as c:
-        for row in c.execute("SELECT id, home, away, fixture_date FROM predictions "
-                             "WHERE outcome IS NULL").fetchall():
+        pending = c.execute("SELECT id, home, away, fixture_date, result_source FROM predictions "
+                            "WHERE outcome IS NULL OR result_source = 'espn'").fetchall()
+        for row in pending:
             want = dt.date.fromisoformat(row["fixture_date"])
             for m in lookup.get((row["home"], row["away"]), []):
                 if abs((dt.date.fromisoformat(m.d) - want).days) <= 1:
-                    c.execute("UPDATE predictions SET outcome=?, home_goals=?, away_goals=?, "
-                              "settled_at=? WHERE id=?",
-                              (m.FTR, int(m.FTHG), int(m.FTAG),
-                               dt.datetime.now().isoformat(timespec="seconds"), row["id"]))
-                    n += 1
+                    _apply(c, row["id"], int(m.FTHG), int(m.FTAG), "football-data")
+                    counts["football-data"] += 1
                     break
-    return n
+
+        today = dt.date.today()
+        todo = c.execute("SELECT id, home, away, fixture_date FROM predictions "
+                         "WHERE outcome IS NULL AND fixture_date <= ?", (today.isoformat(),)).fetchall()
+        if todo:
+            dates = {dt.date.fromisoformat(r["fixture_date"]) for r in todo}
+            dates |= {d + dt.timedelta(days=1) for d in dates}  # late kickoffs / time zones
+            try:
+                finished = fetch_espn_results(list(dates)[:20])
+            except Exception as e:  # fallback is best-effort; never break the update
+                counts["fallback_error"] = str(e)
+                finished = []
+            for row in todo:
+                want = dt.date.fromisoformat(row["fixture_date"])
+                for m in finished:
+                    if (m["home"], m["away"]) == (row["home"], row["away"]) and \
+                            abs((dt.date.fromisoformat(m["date"]) - want).days) <= 1:
+                        _apply(c, row["id"], m["hg"], m["ag"], "espn")
+                        counts["espn"] += 1
+                        break
+    return counts
 
 
 def update() -> str:
     msg = download_latest_results()
-    return f"{msg}; settled {settle()} prediction(s)"
+    n = settle()
+    parts = [f"settled {n['football-data']} from football-data.co.uk, {n['espn']} from ESPN (fallback)"]
+    if n["fallback_error"]:
+        parts.append(f"ESPN fallback unavailable: {n['fallback_error']}")
+    return f"{msg}; " + "; ".join(parts)
 
 
 # --------------------------------------------------------------------------- scoring
