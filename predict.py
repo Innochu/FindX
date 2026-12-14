@@ -17,6 +17,7 @@ import sys
 import anthropic
 
 import agent
+import goals
 import track
 from team_names import resolve_db_name
 
@@ -31,6 +32,9 @@ def show(home, away, date, out):
     print("PREDICTION")
     print(f"  Home win: {_pct(pred.home_win_prob)}   Draw: {_pct(pred.draw_prob)}   "
           f"Away win: {_pct(pred.away_win_prob)}")
+    _n, _c = goals.min_goals(pred.expected_home_goals, pred.expected_away_goals)
+    print(f"  Likely goals: {home} {int(pred.expected_home_goals + 0.5)} - {int(pred.expected_away_goals + 0.5)} {away}")
+    print(f"  Goals in the match: {_n}+  ({100 * _c:.0f}% chance of at least {_n})")
     print(f"  Confidence: {pred.confidence}\n")
 
     mk = results.get("get_market_odds", {})
@@ -125,6 +129,13 @@ def main():
         if "authentication" in str(e).lower():  # SDK raises TypeError when no credentials exist
             fail(auth_help)
         raise
+
+    try:  # betting-site odds for the payout table; best effort, never blocks a prediction
+        import odds_api
+        out["bet_odds"] = odds_api.bet_markets(home, away, dt.date.fromisoformat(args.date))
+    except Exception as e:  # noqa: BLE001
+        out["bet_odds"] = None
+        out.setdefault("notes", []).append(f"Betting odds for the payout table could not be loaded: {e}")
 
     saved_id = None
     if not args.no_save:

@@ -38,6 +38,12 @@ with a short plain-text research summary covering what each source says, where \
 they agree or disagree, which news items you found (with outlet and date), and \
 what is missing.
 
+Also estimate the expected goals for each team. Start from get_goals_estimate, \
+adjust modestly for news (for example a key attacker or goalkeeper out), and keep \
+the figures consistent with your win probabilities: the likelier winner should \
+have the higher expected goals. A typical Premier League match has about 2.7 to 2.9 \
+goals in total; stay near that unless there is a clear reason.
+
 Rules:
 - Bookmaker odds are usually the best single estimate and already price in \
 widely known news. Deviate from them only with a stated reason, and keep \
@@ -55,6 +61,8 @@ class Prediction(BaseModel):
     home_win_prob: float
     draw_prob: float
     away_win_prob: float
+    expected_home_goals: float
+    expected_away_goals: float
     confidence: Literal["low", "medium", "high"]
     key_factors: list[str]
     team_news: list[str]  # each item: "Club: what, (outlet, date)"; empty if none found
@@ -190,6 +198,8 @@ def finalize(client, home, away, date, research):
     if resp.stop_reason == "refusal":
         raise RuntimeError(f"Model declined to answer: {resp.stop_details}")
     pred = resp.parsed_output
+    pred.expected_home_goals = min(max(pred.expected_home_goals, 0.1), 5.0)
+    pred.expected_away_goals = min(max(pred.expected_away_goals, 0.1), 5.0)
     total = pred.home_win_prob + pred.draw_prob + pred.away_win_prob
     if total > 0:  # make the three probabilities sum to exactly 1
         pred.home_win_prob /= total

@@ -11,9 +11,15 @@ from anthropic import beta_tool
 
 import api_football
 import elo
+import goals
 import odds_api
 from harness import df
 from team_names import resolve_api_id, resolve_db_name
+
+
+@functools.lru_cache(maxsize=1)
+def _goals_model():
+    return goals.GoalsModel(df)
 
 
 @functools.lru_cache(maxsize=1)
@@ -156,4 +162,38 @@ def get_head_to_head(home_team: str, away_team: str, n: int = 5) -> str:
     return json.dumps({"meetings": meetings})
 
 
-ALL_TOOLS = [get_elo_prediction, get_market_odds, get_team_news, get_head_to_head]
+@beta_tool
+def get_goals_estimate(home_team: str, away_team: str) -> str:
+    """Get a statistical estimate of how many goals each team is expected to score.
+
+    Built from each team's recent attacking and defensive record (Poisson model).
+    It separates the two teams (who is likelier to score more) better than it
+    predicts the overall total, which is hard to forecast. Use it as the starting
+    point for your expected-goals figures and adjust modestly for team news.
+
+    Args:
+        home_team: Home team name.
+        away_team: Away team name.
+    """
+    h, a = resolve_db_name(home_team), resolve_db_name(away_team)
+    if not h:
+        return _unknown_team(home_team)
+    if not a:
+        return _unknown_team(away_team)
+    try:
+        gm = _goals_model()
+        lam_h, lam_a = gm.expected(h, a)
+        ph, pd_, pa, (sh, sa) = goals.scoreline_probs(lam_h, lam_a)
+    except Exception as e:  # noqa: BLE001
+        return json.dumps({"error": f"Goals estimate failed: {e}"})
+    out = {"expected_home_goals": round(lam_h, 2), "expected_away_goals": round(lam_a, 2),
+           "expected_total_goals": round(lam_h + lam_a, 2), "most_likely_score": f"{sh}-{sa}",
+           "implied_p_home": round(ph, 3), "implied_p_draw": round(pd_, 3), "implied_p_away": round(pa, 3),
+           "data_through": str(gm.last_date)[:10]}
+    unseen = [t for t in (h, a) if t not in gm.idx]
+    if unseen:
+        out["warning"] = f"No history for {', '.join(unseen)}; league-average strength assumed."
+    return json.dumps(out)
+
+
+ALL_TOOLS = [get_elo_prediction, get_market_odds, get_team_news, get_head_to_head, get_goals_estimate]

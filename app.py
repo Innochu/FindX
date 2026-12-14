@@ -8,6 +8,7 @@ latest data, and each one is saved to the track record automatically. This app
 only shows predictions; it never places bets.
 """
 import datetime as dt
+import html as _html
 import json
 import subprocess
 import sys
@@ -16,7 +17,11 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+import crests
 import odds_api
+import payouts
+import slip as betslip
+import goals
 import track
 from team_names import all_teams, resolve_db_name
 
@@ -60,28 +65,223 @@ def pct(x):
     return f"{100 * x:.0f}%"
 
 
-def show_result(d, home, away):
+BETWAY_URL = "https://www.betway.com.ng/sport/soccer"  # plain link: no tracking tag, no bet data in it
+
+
+def _slip():
+    if "slip" not in st.session_state:
+        st.session_state["slip"] = betslip.load()
+    return st.session_state["slip"]
+
+
+def toggle_bet(pid, idx):
+    """A bet-row tick box changed. One pick per match: ticking a row replaces the earlier pick."""
+    slip = _slip()
+    if st.session_state.get(f"leg_{pid}_{idx}"):
+        slip[str(pid)] = {"site": st.session_state.get(f"site_{pid}"), "idx": idx}
+    elif slip.get(str(pid), {}).get("idx") == idx:
+        slip.pop(str(pid))
+    betslip.save(slip)
+
+
+def clear_pick(pid):
+    """The betting site changed, so prices changed: drop this match's pick rather than keep a stale one."""
+    _slip().pop(str(pid), None)
+    betslip.save(_slip())
+
+
+def remove_leg(pid):
+    _slip().pop(str(pid), None)
+    betslip.save(_slip())
+
+
+def clear_slip():
+    _slip().clear()
+    betslip.save(_slip())
+
+
+def show_summary():
+    """The bet slip: every ticked bet, the combined odds and what each stake would return."""
+    legs = betslip.resolve(_slip(), RUNS)
+    st.markdown("#### 🧾 Bet summary")
+    if not legs:
+        st.info("No bets chosen yet. Open a predicted match, then tick the bets you like in its "
+                "**What would come out** table. They are collected here with the combined odds.")
+        return
+    widths = [2.4, 3.4, 1.5, 0.9, 1.4, 1.0, 0.6]
+    for c, h in zip(st.columns(widths), ["Match", "Bet", "Site", "Odds", "Agent's chance", "Result", ""]):
+        c.markdown(f"**{h}**" if h else "")
+    for leg in legs:
+        c = st.columns(widths, vertical_alignment="center")
+        c[0].markdown(f"{leg['match']}  \n:gray[{leg['date']}]")
+        if "missing" in leg:
+            c[1].markdown(f":orange[{leg['missing']}]")
+            c[2].markdown(leg["site"])
+        else:
+            c[1].markdown(leg["bet"])
+            c[2].markdown(leg["site"])
+            c[3].markdown(f"{leg['odds']:.2f}")
+            c[4].markdown("–" if leg["chance"] is None else f"{100 * leg['chance']:.0f}%")
+            c[5].markdown({"Won": "✅ Won", "Lost": "❌ Lost"}.get(leg["result"], "Pending"))
+        c[6].button("✕", key=f"rm_{leg['pid']}", on_click=remove_leg, args=(leg["pid"],),
+                    help="Remove this bet")
+
+    t = betslip.totals(legs)
+    if t["n"] == 0:
+        st.warning("None of the chosen bets has odds any more. Remove them and pick again.")
+        return
+    st.divider()
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Bets (one per match)", t["n"])
+    m2.metric("Total odds", f"{t['odds']:.2f}", help="The odds of every bet multiplied together.")
+    m3.metric("Agent's chance every bet wins", "–" if t["chance"] is None else f"{100 * t['chance']:.0f}%",
+              help="Each bet's chance multiplied together. All bets must win for the slip to pay.")
+    if len(t["sites"]) == 1:
+        st.caption(f"All odds are from **{t['sites'][0]}**.")
+
+    st.markdown("**Choose the amount you would place on this combined bet**")
+    choice = st.radio("Stake", list(payouts.STAKES) + ["Custom"], horizontal=True, key="slip_stake_choice",
+                      format_func=lambda x: "Other amount" if x == "Custom" else payouts.money(x),
+                      label_visibility="collapsed")
+    if choice == "Custom":
+        stake = int(st.number_input("Your stake (₦)", min_value=1, value=2000, step=100, key="slip_stake_custom"))
+    else:
+        stake = int(choice)
+    back = payouts.payout(stake, t["odds"])
+    r1, r2, r3 = st.columns(3)
+    r1.metric("Your stake", payouts.money(stake))
+    r2.metric("Return if every bet wins", payouts.money(back),
+              help=f"{payouts.money(stake)} x total odds {t['odds']:.2f}. This includes your stake back.")
+    r3.metric("Profit if every bet wins", f"+{payouts.money(back - stake)}")
+    if t["chance"] is not None:
+        st.caption(f"The agent rates the chance of every bet winning at about **{100 * t['chance']:.0f}%**. "
+                   "If any one bet loses, you lose the whole stake.")
+    st.link_button("Open Betway to place this bet ↗", BETWAY_URL, type="primary",
+                   help="Opens Betway Nigeria's football page in a new tab. Nothing is sent from this app.")
+    st.caption("You add the selections and confirm the stake yourself on Betway; this app never places bets. "
+               "Betway Nigeria sets its own prices, which can differ from the odds shown here, so check the "
+               "odds on the slip there before you confirm.")
+
+    st.markdown("**The same bet at the other stakes**")
+    st.dataframe(pd.DataFrame(betslip.stake_rows(t["odds"])), width="stretch", hide_index=True)
+
+    if t["status"] == "Lost":
+        st.error("This slip lost: at least one of the bets did not win, so nothing is paid back.")
+    elif t["status"] == "Won":
+        st.success("Every bet won.")
+    if len(t["sites"]) > 1:
+        st.warning(f"These bets use different betting sites ({', '.join(t['sites'])}). A combined bet has to "
+                   "be placed at a single site, so choose the same site on every match.")
+    if t["has_estimate"]:
+        st.caption("The total includes at least one **(est.)** combined price, which is a ceiling: "
+                   "the site's own price for that bet is usually lower.")
+    st.caption("One bet per match, as betting sites require for combined bets. If any single bet loses, "
+               "the whole slip loses. For information only: this app never places bets, and you should only "
+               "stake what you can afford to lose.")
+    st.button("Clear all", on_click=clear_slip)
+
+
+def fetch_bet_odds(pid, home, away, date):
+    try:
+        with st.spinner("Asking the betting sites for their prices (uses 3 Odds API credits)…"):
+            snap = odds_api.bet_markets(home, away, dt.date.fromisoformat(date))
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Could not load betting odds: {e}")
+        return
+    if snap is None:
+        st.warning("The odds feed doesn't list this fixture (it may already have kicked off).")
+        return
+    track.save_bet_odds(pid, snap)
+    st.rerun()
+
+
+def show_bets(d, home, away):
+    """What a stake would return on common bets, from a betting site's odds (information only)."""
     p = d["prediction"]
-    st.subheader(f"{home} v {away}")
+    snap, pid, date = d.get("bet_odds"), d["id"], d.get("fixture_date")
+    st.markdown("#### 💵 What would come out")
+    upcoming_match = bool(date) and date >= dt.date.today().isoformat()
+
+    if snap:
+        side = payouts.pick_side(p["home_win_prob"], p["away_win_prob"])
+        team = home if side == "home" else away
+        sites = payouts.usable_bookmakers(snap, side)
+        if sites:
+            site = st.selectbox("Betting site", sites, index=payouts.default_bookmaker(sites),
+                                key=f"site_{pid}", on_change=clear_pick, args=(pid,))
+            bets = payouts.build_bets(snap, site, side, team, p["home_win_prob"], p["draw_prob"],
+                                      p["away_win_prob"], p.get("expected_home_goals"),
+                                      p.get("expected_away_goals"))
+            rows = payouts.table_rows(bets)
+            picked = _slip().get(str(pid))
+            widths = [0.6, 3.3, 0.8, 1.2, 1.7, 1.7, 1.7, 1.7]
+            heads = ["Add"] + list(rows[0].keys())
+            for c, h in zip(st.columns(widths), heads):
+                c.markdown(f"**{h}**")
+            for i, row in enumerate(rows):
+                c = st.columns(widths, vertical_alignment="center")
+                # the slip is the single source of truth; widget state is re-derived from it every run
+                st.session_state[f"leg_{pid}_{i}"] = bool(picked and picked["idx"] == i and picked["site"] == site)
+                c[0].checkbox("Add to bet summary", key=f"leg_{pid}_{i}", on_change=toggle_bet,
+                              args=(pid, i), disabled=not upcoming_match, label_visibility="collapsed")
+                for col, val in zip(c[1:], row.values()):
+                    col.markdown(val)
+            if upcoming_match:
+                st.caption("Tick a bet to add it to the **Summary** (one bet per match; ticking another replaces it).")
+            else:
+                st.caption("This match has already been played, so its bets can't be added to the summary.")
+            st.caption(
+                f"Each amount is the **total paid back if the bet wins**, with your profit in brackets. "
+                f"If it loses you lose the stake. The bets are for {team}, the side the agent rates likelier to win. "
+                "**(est.)** rows multiply the two prices; the site's own price for the combination is usually lower, "
+                "so treat those as a ceiling. Odds are from UK listings of these sites; Nigerian sites such as Bet9ja "
+                f"or SportyBet set their own prices, so check there before you bet. Odds captured {snap['fetched_at'].replace('T', ' ')}"
+                " and they change.")
+        else:
+            st.info("No betting site listed all of these markets for this match.")
+        if upcoming_match and st.button("Refresh odds (uses 3 Odds API credits)", key=f"refresh_{pid}"):
+            fetch_bet_odds(pid, d["home"], d["away"], date)
+    else:
+        st.caption("No betting odds were saved with this prediction.")
+        if upcoming_match and st.button("Load betting odds now (uses 3 Odds API credits)", key=f"load_{pid}"):
+            fetch_bet_odds(pid, d["home"], d["away"], date)
+    st.caption("For information only. This app never places bets, and betting always carries a risk "
+               "of losing your stake, so only stake what you can afford to lose.")
+
+
+def show_result(d, home, away, final=None):
+    """Show a prediction. `final` = (home_goals, away_goals) once the match has been played."""
+    p = d["prediction"]
+    st.markdown(matchup_html(home, away, 72), unsafe_allow_html=True)
+    has_goals = p.get("expected_home_goals") is not None
+    if has_goals:
+        n_min, n_chance = goals.min_goals(p["expected_home_goals"], p["expected_away_goals"])
+    if final is not None:
+        hg, ag = final
+        msg = f"**Full time: {home} {hg} – {ag} {away}**"
+        if has_goals:
+            msg += (f"  ·  the agent's goals call was **{n_min}+** and the match had {hg + ag}: "
+                    f"{'✅ correct' if hg + ag >= n_min else '❌ missed'}")
+        st.success(msg)
+
     c1, c2, c3, c4 = st.columns(4)
     c1.metric(f"{home} win", pct(p["home_win_prob"]))
     c2.metric("Draw", pct(p["draw_prob"]))
     c3.metric(f"{away} win", pct(p["away_win_prob"]))
     c4.metric("Confidence", p["confidence"].capitalize())
 
-    mk = d["results"].get("get_market_odds", {})
-    el = d["results"].get("get_elo_prediction", {})
-    rows = [{"Source": "Agent", home: p["home_win_prob"], "Draw": p["draw_prob"], away: p["away_win_prob"]}]
-    if "p_home" in mk:
-        rows.append({"Source": f"Market ({mk['bookmaker_count']} bookmakers)",
-                     home: mk["p_home"], "Draw": mk["p_draw"], away: mk["p_away"]})
-    if "p_home" in el:
-        rows.append({"Source": f"Elo (through {el['ratings_through']})",
-                     home: el["p_home"], "Draw": el["p_draw"], away: el["p_away"]})
-    tbl = pd.DataFrame(rows).set_index("Source")
-    st.dataframe(tbl.style.format("{:.0%}"), use_container_width=True)
-    if "p_home" not in mk:
-        st.info(f"Market odds unavailable: {mk.get('note') or mk.get('error') or 'not queried'}")
+    if has_goals:
+        g1, g2, g3 = st.columns(3)
+        g1.metric(f"{home} likely goals", f"{int(p['expected_home_goals'] + 0.5)}")
+        g2.metric(f"{away} likely goals", f"{int(p['expected_away_goals'] + 0.5)}")
+        g3.metric("Goals in the match", f"{n_min}+", delta=f"{100 * n_chance:.0f}% chance", delta_color="off",
+                  help="At least this many goals in total (both teams together). Most matches have about 2.8.")
+    else:
+        st.caption("Made before goal estimates were added, so this prediction has no goals call.")
+
+    tbl = pd.DataFrame([{"Source": "Agent", home: p["home_win_prob"], "Draw": p["draw_prob"],
+                         away: p["away_win_prob"]}]).set_index("Source")
+    st.dataframe(tbl.style.format("{:.0%}"), width="stretch")
 
     left, right = st.columns(2)
     with left:
@@ -101,69 +301,216 @@ def show_result(d, home, away):
         st.warning(n)
     if d["news_sources"]:
         with st.expander(f"{len(d['news_sources'])} web pages consulted"):
-            for s in d["news_sources"]:
-                st.markdown(f"- [{s['title'] or s['url']}]({s['url']})")
-    st.caption(f"Saved as prediction #{d['id']} · model {d['model']} · "
+            for src in d["news_sources"]:
+                st.markdown(f"- [{src['title'] or src['url']}]({src['url']})")
+    show_bets(d, home, away)
+    when = f"Predicted {d['saved_at'].replace('T', ' ')} · " if d.get("saved_at") else "Saved "
+    st.caption(f"{when}as prediction #{d['id']} · model {d['model']} · "
                "A prediction only. No bet is placed and any wagering decision is yours alone.")
+
+
+def show_saved(row):
+    """Re-display a stored prediction (row of track.latest_runs) with its full analysis."""
+    d = {"prediction": {
+            "home_win_prob": row["p_home"], "draw_prob": row["p_draw"], "away_win_prob": row["p_away"],
+            "confidence": row["confidence"],
+            "expected_home_goals": row["exp_home_goals"], "expected_away_goals": row["exp_away_goals"],
+            "key_factors": json.loads(row["key_factors"] or "[]"),
+            "team_news": json.loads(row["team_news"] or "[]"),
+            "rationale": row["rationale"] or "", "caveats": row["caveats"] or ""},
+         "notes": [], "news_sources": json.loads(row["sources"] or "[]"),
+         "id": int(row["id"]), "model": row["model"], "saved_at": row["created_at"],
+         "home": row["home"], "away": row["away"], "fixture_date": row["fixture_date"],
+         "bet_odds": json.loads(row["bet_odds"]) if isinstance(row.get("bet_odds"), str) else None}
+    if pd.isna(row["exp_home_goals"]):  # predicted before goal estimates existed: no goals call stored
+        d["prediction"]["expected_home_goals"] = d["prediction"]["expected_away_goals"] = None
+    final = None if pd.isna(row["outcome"]) else (int(row["home_goals"]), int(row["away_goals"]))
+    show_result(d, row["home"], row["away"], final)
+
+
+CSS = """<style>
+:root { --line: rgba(255,255,255,.14); }
+[data-testid="stSidebar"] {
+  background: repeating-linear-gradient(180deg, #0e2a19 0 56px, #11321e 56px 112px);
+  border-right: 3px solid #1c5b35; }
+[data-testid="stSidebar"] > div:first-child { background: transparent; }
+[data-testid="stSidebar"] .stButton button { border-radius: 10px; font-size: 12px; min-height: 30px; padding: 2px 8px;
+  background: rgba(34,197,94,.12); border: 1px solid rgba(134,239,172,.45); color: #d1fae5; }
+[data-testid="stSidebar"] .stButton button:hover { background: #22c55e; color: #052e16; border-color: #22c55e; }
+.brand { text-align: center; padding: 14px 8px 12px; border-radius: 14px; margin-bottom: 14px;
+  background: linear-gradient(135deg, #166534, #15803d 60%, #22c55e); border: 1px solid rgba(255,255,255,.2);
+  box-shadow: 0 4px 18px rgba(0,0,0,.35); }
+.brand .ball { font-size: 34px; line-height: 1; }
+.brand .name { font-weight: 800; letter-spacing: .09em; font-size: 14px; text-transform: uppercase; margin-top: 4px; color: #fff; }
+.brand .tag { font-size: 11px; color: #eafff1; opacity: .85; }
+.week-h { font-weight: 700; letter-spacing: .14em; font-size: 12px; text-transform: uppercase; color: #86efac; margin: 4px 2px 0; }
+.day { font-size: 12px; color: #a7f3d0; opacity: .9; margin: 12px 2px 5px; border-bottom: 1px dashed var(--line); padding-bottom: 2px; }
+.fx { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; margin-bottom: 4px;
+  background: rgba(0,0,0,.30); border: 1px solid var(--line); border-radius: 12px; }
+.fx .t { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 13px; }
+.fx .vs { opacity: .6; font-weight: 500; font-size: 11px; }
+.fx { flex-wrap: wrap; }
+.fx .doneline { flex-basis: 100%; }
+.fx .done { display: inline-block; white-space: nowrap; background: #166534; color: #bbf7d0;
+  border-radius: 8px; font-size: 10px; font-weight: 700; padding: 1px 8px; letter-spacing: .03em; }
+.fx .ko { font-size: 11px; opacity: .8; white-space: nowrap; }
+.crest { display: inline-flex; align-items: center; justify-content: center; flex: none; border-radius: 50%;
+  background: rgba(255,255,255,.94); box-shadow: 0 1px 4px rgba(0,0,0,.45); }
+.crest img { width: 78%; height: 78%; object-fit: contain; }
+.crest.init { color: #fff; font-weight: 800; }
+.hero { border-radius: 18px; padding: 20px 26px; margin-bottom: 14px; color: #fff;
+  border: 1px solid rgba(255,255,255,.2); box-shadow: 0 6px 24px rgba(0,0,0,.35);
+  background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 120' preserveAspectRatio='none'><g fill='none' stroke='white' stroke-opacity='.2' stroke-width='2'><line x1='400' y1='0' x2='400' y2='120'/><circle cx='400' cy='60' r='38'/><rect x='1' y='25' width='90' height='70'/><rect x='709' y='25' width='90' height='70'/></g></svg>") center/100% 100% no-repeat,
+              linear-gradient(120deg, #14532d, #166534 55%, #22c55e); }
+.hero h1 { margin: 0; padding: 0; font-size: 30px; font-weight: 800; letter-spacing: .01em; color: #fff; }
+.hero p { margin: 4px 0 0; font-size: 14px; color: #dcfce7; }
+.matchup { display: flex; align-items: center; justify-content: center; gap: 28px; padding: 18px 10px; margin: 6px 0 12px;
+  border-radius: 16px; border: 1px solid var(--line);
+  background: radial-gradient(ellipse at center, rgba(34,197,94,.20), rgba(0,0,0,.25) 72%); }
+.matchup .side { display: flex; flex-direction: column; align-items: center; gap: 8px; min-width: 150px; }
+.matchup .tname { font-weight: 800; font-size: 20px; text-align: center; }
+.matchup .vsbig { font-weight: 900; font-size: 22px; color: #86efac; text-align: center; }
+.matchup .sub { font-size: 12px; font-weight: 500; color: #e6f4ea; opacity: .75; margin-top: 2px; }
+</style>"""
+
+
+def matchup_html(home, away, size=64, sub=""):
+    esc = _html.escape
+    return ('<div class="matchup">'
+            f'<div class="side">{crests.badge_html(home, size)}<div class="tname">{esc(home)}</div></div>'
+            f'<div class="vsbig">VS<div class="sub">{esc(sub)}</div></div>'
+            f'<div class="side">{crests.badge_html(away, size)}<div class="tname">{esc(away)}</div></div>'
+            '</div>')
+
+
+def pick_fixture(label, predicted=False):
+    st.session_state["fixture_mode"] = "Upcoming fixtures"
+    st.session_state["match_label"] = label
+    st.session_state["main_tabs"] = "Predict"   # jump to the Predict tab
+    st.session_state["just_picked"] = (label, predicted)
+    if not predicted:
+        st.session_state["auto_run"] = label    # start the prediction without a second click
+
+
+def week_fixtures(rows, days=7, fallback=8):
+    """Fixtures in the next `days` days (or the next few if none fall in that window)."""
+    now = dt.datetime.now(dt.timezone.utc)
+    soon = [r for r in rows if now - dt.timedelta(hours=3) <= r["kickoff"] <= now + dt.timedelta(days=days)]
+    return soon or [r for r in rows if r["kickoff"] >= now][:fallback]
+
 
 
 # ----------------------------------------------------------------------------- layout
 
-st.title("⚽ Football Prediction Agent")
-st.caption("Premier League · Claude agent combining an Elo model, bookmaker odds and web team news. "
-           "Predictions only; it never places bets.")
+st.markdown(CSS, unsafe_allow_html=True)
+st.markdown('<div class="hero"><h1>⚽ Football Prediction Agent</h1>'
+            '<p>Premier League · Claude agent combining an Elo model, bookmaker odds and web team news. '
+            'Predictions only; it never places bets.</p></div>', unsafe_allow_html=True)
+
+if "just_picked" in st.session_state:
+    _lbl, _was = st.session_state.pop("just_picked")
+    st.toast(f"{_lbl}: already predicted. Here is the saved analysis." if _was
+             else f"Predicting {_lbl}. This takes 1 to 3 minutes; stay on this page.", icon="⚽")
+if "done_toast" in st.session_state:
+    st.toast(st.session_state.pop("done_toast"), icon="✅")
+
+RUNS = track.latest_runs()
 
 with st.sidebar:
-    st.header("Settings")
-    news = st.toggle("Search the web for team news", value=True,
-                     help="Uses Claude's web search on the sites in news_sites.txt. "
-                          "Slower and costs more, but it is the only source of injury information.")
-    st.caption("Edit `news_sites.txt` to change which outlets are searched.")
-    st.divider()
+    st.markdown('<div class="brand"><div class="ball">⚽</div><div class="name">Matchday Agent</div>'
+                '<div class="tag">Predictions only · no bets placed</div></div>', unsafe_allow_html=True)
+    st.markdown('<div class="week-h">This week</div>', unsafe_allow_html=True)
     try:
-        _, remaining = upcoming()
-        st.caption(f"Odds API requests left this month: {remaining or 'unknown'}")
+        week, _ = upcoming()
+        week = week_fixtures(week)
     except Exception:
-        pass
-    if st.button("Refresh fixtures"):
-        upcoming.clear()
-        odds_api.CACHE_FILE.unlink(missing_ok=True)
-        odds_api.upcoming_events.cache_clear()
-        st.rerun()
+        week = []
+        st.caption("Fixtures unavailable right now.")
+    last_day = None
+    for n, r in enumerate(week):
+        if r["date"] != last_day:
+            last_day = r["date"]
+            st.markdown(f'<div class="day">{r["kickoff"]:%A %d %b}</div>', unsafe_allow_html=True)
+        done = track.find_prediction(r["home"], r["away"], r["date"], RUNS) is not None
+        tag = '<div class="doneline"><span class="done">✓ Predicted</span></div>' if done else ""
+        st.markdown(
+            '<div class="fx"><div class="t">'
+            f'{crests.badge_html(r["home"], 26)}<span>{crests.info(r["home"])["abbr"]}</span>'
+            f'<span class="vs">v</span><span>{crests.info(r["away"])["abbr"]}</span>{crests.badge_html(r["away"], 26)}'
+            f'</div><div class="ko">{r["kickoff"]:%H:%M}</div>{tag}</div>', unsafe_allow_html=True)
+        st.button("View prediction" if done else "Predict this match", key=f"pick_{n}",
+                  on_click=pick_fixture, args=(r["label"], done), width="stretch")
 
-tab_predict, tab_track = st.tabs(["Predict", "Track record"])
+tab_predict, tab_track = st.tabs(["Predict", "Track record"], key="main_tabs", on_change="rerun")
+
+def predict_screen(mode):
+        home = away = date = None
+        sub = ""
+        if mode == "Upcoming fixtures":
+            try:
+                fixtures, _ = upcoming()
+            except Exception as e:
+                fixtures = []
+                st.error(f"Could not load fixtures: {e}")
+            if fixtures:
+                by_label = {r["label"]: r for r in fixtures}
+                label = st.selectbox(
+                    "Match", list(by_label), key="match_label",
+                    format_func=lambda l: ("✓ " if track.find_prediction(
+                        by_label[l]["home"], by_label[l]["away"], by_label[l]["date"], RUNS) is not None else "") + l)
+                choice = by_label[label]
+                home, away, date = choice["home"], choice["away"], choice["date"]
+                sub = f"{choice['kickoff']:%a %d %b · %H:%M} UTC"
+        else:
+            names = sorted(t[0] for t in all_teams())
+            c1, c2, c3 = st.columns(3)
+            home = c1.selectbox("Home team", names, index=names.index("Arsenal"))
+            away = c2.selectbox("Away team", names, index=names.index("Chelsea"))
+            date = c3.date_input("Match date", value=dt.date.today() + dt.timedelta(days=3)).isoformat()
+            st.caption("Odds only exist for fixtures bookmakers have listed; others get no market data.")
+            sub = f"{dt.date.fromisoformat(date):%a %d %b}"
+
+        existing = track.find_prediction(home, away, date, RUNS) if home and away else None
+        if existing is not None:
+            # already predicted: show the saved analysis; the match is not predicted a second time
+            st.info(f"Already predicted on {existing['created_at'].replace('T', ' ')}. Each match is predicted "
+                    "once, so here is the saved analysis.")
+            st.session_state.pop("auto_run", None)  # a queued run must never fire for a predicted match
+            for note in st.session_state.pop("run_notes", []):
+                st.warning(note)
+            show_saved(existing)
+        elif home and away:
+            st.markdown(matchup_html(home, away, 72, sub), unsafe_allow_html=True)
+            news = st.toggle("Search the web for team news", value=True,
+                             help="Uses Claude's web search on the sites in news_sites.txt. "
+                                  "Slower and costs more, but it is the only source of injury information.")
+            go = st.button("Run prediction", type="primary", disabled=home == away)
+            queued = st.session_state.pop("auto_run", None)  # set by a sidebar "Predict this match" click
+            if queued and mode == "Upcoming fixtures" and queued == st.session_state.get("match_label"):
+                go = True
+            if go:
+                try:
+                    with st.spinner("The agent is researching the fixture (typically 1–3 minutes)…"):
+                        result = run_predict(home, away, date, news)
+                    st.session_state["run_notes"] = result.get("notes", [])
+                    st.session_state["done_toast"] = f"Prediction ready: {home} v {away}"
+                    st.rerun()  # reloads this match as "already predicted", showing the saved analysis
+                except Exception as e:
+                    st.error(f"Prediction failed: {e}")
+                    st.toast(f"Prediction failed for {home} v {away}", icon="⚠️")
+
 
 with tab_predict:
-    mode = st.radio("Fixture", ["Upcoming fixtures", "Pick teams manually"], horizontal=True)
-    home = away = date = None
-    if mode == "Upcoming fixtures":
-        try:
-            fixtures, _ = upcoming()
-        except Exception as e:
-            fixtures = []
-            st.error(f"Could not load fixtures: {e}")
-        if fixtures:
-            choice = st.selectbox("Match", fixtures, format_func=lambda r: r["label"])
-            home, away, date = choice["home"], choice["away"], choice["date"]
+    _slip()  # load the saved bet slip once per session
+    mode = st.radio("Fixture", ["Upcoming fixtures", "Pick teams manually", "Summary"], horizontal=True,
+                    key="fixture_mode")  # fixed labels: a changing label would reset the radio
+    if mode == "Summary":
+        show_summary()
     else:
-        names = sorted(t[0] for t in all_teams())
-        c1, c2, c3 = st.columns(3)
-        home = c1.selectbox("Home team", names, index=names.index("Arsenal"))
-        away = c2.selectbox("Away team", names, index=names.index("Chelsea"))
-        date = c3.date_input("Match date", value=dt.date.today() + dt.timedelta(days=3)).isoformat()
-        st.caption("Odds only exist for fixtures bookmakers have listed; others get no market data.")
+        if _slip():
+            st.caption(f"🧾 {len(_slip())} bet{'s' if len(_slip()) != 1 else ''} in your **Summary**")
+        predict_screen(mode)
 
-    if home and away and st.button("Run prediction", type="primary", disabled=home == away):
-        try:
-            with st.spinner("The agent is researching the fixture (typically 1–3 minutes)…"):
-                result = run_predict(home, away, date, news)
-            st.session_state["last"] = (result, home, away)
-        except Exception as e:
-            st.error(f"Prediction failed: {e}")
-
-    if "last" in st.session_state:
-        st.divider()
-        show_result(*st.session_state["last"])
 
 with tab_track:
     c1, c2 = st.columns([1, 3])
@@ -177,16 +524,22 @@ with tab_track:
     sc = track.scorecard()
     allp = track.load_predictions()
     m1, m2, m3 = st.columns(3)
-    m1.metric("Predictions saved", len(allp))
+    m1.metric("Fixtures predicted", len(track.fixture_view()))
     m2.metric("Settled", sc["settled"])
-    m3.metric("Fully comparable", sc["scored"])
+    m3.metric("Scored", sc["scored"])
 
     if sc.get("metrics"):
-        st.markdown("**Agent vs market vs Elo, on the same fixtures** (lower log loss / Brier is better)")
-        mt = pd.DataFrame(sc["metrics"]).T.rename(
+        st.markdown("**Agent scorecard** (lower log loss / Brier is better)")
+        mt = pd.DataFrame(sc["metrics"]).T.loc[["agent"]].rename(
+            index={"agent": "Agent"},
             columns={"log_loss": "Log loss", "brier": "Brier", "accuracy": "Accuracy"})
         st.dataframe(mt.style.format({"Log loss": "{:.4f}", "Brier": "{:.4f}", "Accuracy": "{:.0%}"}),
-                     use_container_width=True)
+                     width="stretch")
+        if "goals" in sc:
+            g = sc["goals"]
+            st.markdown(f"**Total goals** ({g['n']} games): the agent's estimate is off by "
+                        f"**{g['mae_total']:.2f}** goals on average; always guessing the league "
+                        f"average would be off by {g['baseline_mae_total']:.2f}.")
         if sc["scored"] < 30:
             st.info(f"Only {sc['scored']} fixtures so far. Differences this small are mostly noise; "
                     "judge after 100+ settled predictions.")
@@ -196,8 +549,19 @@ with tab_track:
         st.info("No predictions yet. Run one on the Predict tab; it is saved automatically.")
 
     if len(allp):
-        view = allp[["id", "created_at", "home", "away", "fixture_date", "p_home", "p_draw",
-                     "p_away", "confidence", "news_enabled", "outcome", "home_goals", "away_goals"]].copy()
-        st.dataframe(
-            view.style.format({"p_home": "{:.0%}", "p_draw": "{:.0%}", "p_away": "{:.0%}"}, na_rep="–"),
-            use_container_width=True, hide_index=True)
+        st.caption("Probabilities read Home / Draw / Away. If a fixture was predicted more than once, "
+                   "only the latest run is shown.")
+        st.dataframe(track.fixture_view(), width="stretch", hide_index=True)
+
+        def _opt(i):
+            r = RUNS.iloc[i]
+            score = "" if pd.isna(r["outcome"]) else f"  ·  full time {int(r['home_goals'])}–{int(r['away_goals'])}"
+            return f"{r['fixture_date']}  {r['home']} v {r['away']}{score}"
+
+        st.markdown("**Open the full analysis for a match** (before or after it has been played)")
+        pick = st.selectbox("Match", [None] + list(range(len(RUNS))), index=0, label_visibility="collapsed",
+                            format_func=lambda i: "Choose a match…" if i is None else _opt(i),
+                            key="track_pick")
+        if pick is not None:
+            st.divider()
+            show_saved(RUNS.iloc[pick])

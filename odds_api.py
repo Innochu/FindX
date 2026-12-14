@@ -113,6 +113,67 @@ def find_match_odds(home_db: str, away_db: str, date: dt.date):
     return None
 
 
+BET_MARKETS = "h2h,double_chance,alternate_totals"  # 3 credits per fetch (1 per market per region)
+
+
+def bet_markets(home_db: str, away_db: str, date: dt.date):
+    """
+    Per-bookmaker odds for the bets the UI prices: win/draw/win, double chance and
+    over/under 1.5 goals. Costs 3 credits. Returns None if the fixture isn't listed.
+    {"bookmakers": {title: {"home","draw","away","dc_home_draw","dc_away_draw",
+                            "dc_home_away","over_1_5","under_1_5"}}, ...}
+    """
+    events, _ = upcoming_events()  # fixture list (cached) just to find the event id
+    ev = None
+    for e in events:
+        if resolve_db_name(e["home_team"]) == home_db and resolve_db_name(e["away_team"]) == away_db:
+            ko = dt.datetime.fromisoformat(e["commence_time"].replace("Z", "+00:00"))
+            if abs((ko.date() - date).days) <= 1:
+                ev = e
+                break
+    if ev is None:
+        return None
+    key = os.getenv("ODDS_API_KEY")
+    if not key:
+        raise OddsApiError("ODDS_API_KEY is not set (add it to .env).")
+    try:
+        r = requests.get(f"{BASE}/sports/{SPORT}/events/{ev['id']}/odds", headers={"x-api-key": key},
+                         params={"regions": REGIONS, "markets": BET_MARKETS, "oddsFormat": "decimal"},
+                         timeout=TIMEOUT)
+    except requests.RequestException as e:
+        raise OddsApiError(f"network error calling The Odds API: {e}") from e
+    if r.status_code == 429:
+        raise OddsApiError("The Odds API rate limit or monthly quota reached.")
+    if r.status_code != 200:
+        raise OddsApiError(f"The Odds API returned HTTP {r.status_code}: {r.text[:200]}")
+    data = r.json()
+    h, a = ev["home_team"], ev["away_team"]
+    books = {}
+    for bm in data.get("bookmakers", []):
+        row = {}
+        for mk in bm.get("markets", []):
+            for o in mk.get("outcomes", []):
+                name, price = o.get("name"), o.get("price")
+                if price is None:
+                    continue
+                if mk["key"] == "h2h":
+                    k = "home" if name == h else "away" if name == a else "draw" if name == "Draw" else None
+                elif mk["key"] == "double_chance":
+                    k = {f"{h} or Draw": "dc_home_draw", f"{a} or Draw": "dc_away_draw",
+                         f"{h} or {a}": "dc_home_away"}.get(name)
+                elif mk["key"] == "alternate_totals" and o.get("point") == 1.5:
+                    k = "over_1_5" if name == "Over" else "under_1_5" if name == "Under" else None
+                else:
+                    k = None
+                if k:
+                    row[k] = float(price)
+        if row:
+            books[bm["title"]] = row
+    return {"fetched_at": dt.datetime.now().isoformat(timespec="seconds"), "kickoff": ev["commence_time"],
+            "home_team": h, "away_team": a, "credits_used": r.headers.get("x-requests-last"),
+            "requests_remaining": r.headers.get("x-requests-remaining"), "bookmakers": books}
+
+
 if __name__ == "__main__":
     evs, remaining = upcoming_events()
     print(f"{len(evs)} upcoming EPL fixtures; requests remaining this month: {remaining}")
