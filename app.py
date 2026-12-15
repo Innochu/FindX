@@ -7,17 +7,17 @@ Predictions run in a separate process (predict.py --json) so every run sees the
 latest data, and each one is saved to the track record automatically. This app
 only shows predictions; it never places bets.
 """
+import base64
 import datetime as dt
 import html as _html
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
 import crests
+import jobs
 import odds_api
 import payouts
 import slip as betslip
@@ -26,6 +26,10 @@ import track
 from team_names import all_teams, resolve_db_name
 
 ROOT = Path(__file__).parent
+
+CREATOR_NAME = "Chukwudi Innocent"
+CREATOR_TITLE = "Creator & Developer"
+CREATOR_PHOTO = ("creator.jpg", "creator.jpeg", "creator.png")  # optional: drop one in assets/
 
 st.set_page_config(page_title="Football Prediction Agent", page_icon="⚽", layout="wide")
 
@@ -45,20 +49,6 @@ def upcoming():
                      "label": f"{ko:%a %d %b %H:%M} UTC — {h} v {a}"})
     rows.sort(key=lambda r: r["kickoff"])
     return rows, remaining
-
-
-def run_predict(home, away, date, news):
-    cmd = [sys.executable, str(ROOT / "predict.py"), "--home", home, "--away", away,
-           "--date", date, "--json"] + ([] if news else ["--no-news"])
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-                          timeout=900)
-    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
-    if not lines:
-        raise RuntimeError((proc.stderr or proc.stdout or "no output").strip()[-1500:])
-    data = json.loads(lines[-1])
-    if "error" in data:
-        raise RuntimeError(data["error"])
-    return data
 
 
 def pct(x):
@@ -353,6 +343,10 @@ CSS = """<style>
 .fx .doneline { flex-basis: 100%; }
 .fx .done { display: inline-block; white-space: nowrap; background: #166534; color: #bbf7d0;
   border-radius: 8px; font-size: 10px; font-weight: 700; padding: 1px 8px; letter-spacing: .03em; }
+.fx .busy { display: inline-block; white-space: nowrap; background: #78350f; color: #fde68a;
+  border-radius: 8px; font-size: 10px; font-weight: 700; padding: 1px 8px; letter-spacing: .03em; }
+.fx .fail { display: inline-block; white-space: nowrap; background: #7f1d1d; color: #fecaca;
+  border-radius: 8px; font-size: 10px; font-weight: 700; padding: 1px 8px; letter-spacing: .03em; }
 .fx .ko { font-size: 11px; opacity: .8; white-space: nowrap; }
 .crest { display: inline-flex; align-items: center; justify-content: center; flex: none; border-radius: 50%;
   background: rgba(255,255,255,.94); box-shadow: 0 1px 4px rgba(0,0,0,.45); }
@@ -371,6 +365,20 @@ CSS = """<style>
 .matchup .tname { font-weight: 800; font-size: 20px; text-align: center; }
 .matchup .vsbig { font-weight: 900; font-size: 22px; color: #86efac; text-align: center; }
 .matchup .sub { font-size: 12px; font-weight: 500; color: #e6f4ea; opacity: .75; margin-top: 2px; }
+.maker { display: flex; align-items: center; gap: 12px; padding: 11px 12px; margin-bottom: 14px; border-radius: 14px;
+  background: linear-gradient(135deg, rgba(250,204,21,.16), rgba(0,0,0,.35) 60%); border: 1px solid rgba(250,204,21,.45); }
+.maker .face { flex: none; width: 60px; height: 60px; border-radius: 50%; display: flex; align-items: center;
+  justify-content: center; overflow: hidden; font-weight: 800; font-size: 17px; color: #422006;
+  background: linear-gradient(135deg, #fde68a, #f59e0b); box-shadow: 0 0 0 2px rgba(253,230,138,.55); }
+.maker .face img { width: 100%; height: 100%; object-fit: cover; }
+.maker .by { font-size: 9px; letter-spacing: .18em; text-transform: uppercase; color: #fde68a; }
+.maker .who { font-weight: 800; font-size: 14px; color: #fff; line-height: 1.25; }
+.maker .role { font-size: 11px; color: #d1fae5; opacity: .8; }
+.hero .byline { display: inline-block; margin-top: 10px; padding: 3px 12px; border-radius: 999px; font-size: 12px;
+  background: rgba(0,0,0,.28); border: 1px solid rgba(253,230,138,.55); color: #fef3c7; }
+.hero .byline b { color: #fff; }
+.signoff { text-align: center; font-size: 12px; opacity: .7; margin-top: 30px; padding-top: 12px;
+  border-top: 1px solid var(--line); }
 </style>"""
 
 
@@ -383,13 +391,17 @@ def matchup_html(home, away, size=64, sub=""):
             '</div>')
 
 
-def pick_fixture(label, predicted=False):
+def pick_fixture(label, home, away, date, start):
+    """Sidebar click: open that match and, if it still needs a prediction, queue it in the background.
+    Other predictions already running keep running, so any number of matches can be started."""
     st.session_state["fixture_mode"] = "Upcoming fixtures"
     st.session_state["match_label"] = label
     st.session_state["main_tabs"] = "Predict"   # jump to the Predict tab
-    st.session_state["just_picked"] = (label, predicted)
-    if not predicted:
-        st.session_state["auto_run"] = label    # start the prediction without a second click
+    if start:
+        jobs.start(home, away, date, news=True)
+        st.session_state["just_picked"] = f"Predicting {label}. It runs in the background, so you can start more matches."
+    else:
+        st.session_state["just_picked"] = None
 
 
 def week_fixtures(rows, days=7, fallback=8):
@@ -400,25 +412,48 @@ def week_fixtures(rows, days=7, fallback=8):
 
 
 
+def creator_card():
+    """Sidebar signature card. Shows assets/creator.jpg|png if present, otherwise initials."""
+    photo = next((ROOT / "assets" / n for n in CREATOR_PHOTO if (ROOT / "assets" / n).exists()), None)
+    if photo:
+        kind = "png" if photo.suffix == ".png" else "jpeg"
+        data = base64.b64encode(photo.read_bytes()).decode()
+        face = f'<img src="data:image/{kind};base64,{data}" alt="{_html.escape(CREATOR_NAME)}">'
+    else:
+        face = _html.escape("".join(w[0] for w in CREATOR_NAME.split())[:2].upper())
+    return (f'<div class="maker"><div class="face">{face}</div><div>'
+            f'<div class="by">Created by</div><div class="who">{_html.escape(CREATOR_NAME)}</div>'
+            f'<div class="role">{_html.escape(CREATOR_TITLE)}</div></div></div>')
+
+
 # ----------------------------------------------------------------------------- layout
 
 st.markdown(CSS, unsafe_allow_html=True)
 st.markdown('<div class="hero"><h1>⚽ Football Prediction Agent</h1>'
             '<p>Premier League · Claude agent combining an Elo model, bookmaker odds and web team news. '
-            'Predictions only; it never places bets.</p></div>', unsafe_allow_html=True)
+            'Predictions only; it never places bets.</p>'
+            f'<div class="byline">Designed &amp; built by <b>{_html.escape(CREATOR_NAME)}</b></div></div>',
+            unsafe_allow_html=True)
 
-if "just_picked" in st.session_state:
-    _lbl, _was = st.session_state.pop("just_picked")
-    st.toast(f"{_lbl}: already predicted. Here is the saved analysis." if _was
-             else f"Predicting {_lbl}. This takes 1 to 3 minutes; stay on this page.", icon="⚽")
-if "done_toast" in st.session_state:
-    st.toast(st.session_state.pop("done_toast"), icon="✅")
+JOBS = jobs.snapshot()  # one consistent view of every background prediction for this whole run
+_msg = st.session_state.pop("just_picked", None)
+if _msg:
+    st.toast(_msg, icon="⚽")
+for _k, _j in JOBS.items():  # announce predictions that finished since the last run of this page
+    _was = st.session_state.get("jobs_prev", {}).get(_k, {}).get("state")
+    if _was in jobs.ACTIVE and _j["state"] == "done":
+        st.toast(f"Prediction ready: {_j['label']}", icon="✅")
+    elif _was in jobs.ACTIVE and _j["state"] == "failed":
+        st.toast(f"Prediction failed: {_j['label']}", icon="⚠️")
+st.session_state["jobs_prev"] = JOBS
+
 
 RUNS = track.latest_runs()
 
 with st.sidebar:
     st.markdown('<div class="brand"><div class="ball">⚽</div><div class="name">Matchday Agent</div>'
                 '<div class="tag">Predictions only · no bets placed</div></div>', unsafe_allow_html=True)
+    st.markdown(creator_card(), unsafe_allow_html=True)
     st.markdown('<div class="week-h">This week</div>', unsafe_allow_html=True)
     try:
         week, _ = upcoming()
@@ -432,16 +467,33 @@ with st.sidebar:
             last_day = r["date"]
             st.markdown(f'<div class="day">{r["kickoff"]:%A %d %b}</div>', unsafe_allow_html=True)
         done = track.find_prediction(r["home"], r["away"], r["date"], RUNS) is not None
-        tag = '<div class="doneline"><span class="done">✓ Predicted</span></div>' if done else ""
+        job = JOBS.get(jobs.key(r["home"], r["away"], r["date"]))
+        if done:
+            tag, label, start = '<span class="done">✓ Predicted</span>', "View prediction", False
+        elif job and job["state"] in jobs.ACTIVE:
+            tag = f'<span class="busy">⏳ {"Waiting" if job["state"] == "queued" else "Predicting…"}</span>'
+            label, start = "View progress", False
+        elif job and job["state"] == "failed":
+            tag, label, start = '<span class="fail">⚠ Failed</span>', "Try again", True
+        else:
+            tag, label, start = "", "Predict this match", True
         st.markdown(
             '<div class="fx"><div class="t">'
             f'{crests.badge_html(r["home"], 26)}<span>{crests.info(r["home"])["abbr"]}</span>'
             f'<span class="vs">v</span><span>{crests.info(r["away"])["abbr"]}</span>{crests.badge_html(r["away"], 26)}'
-            f'</div><div class="ko">{r["kickoff"]:%H:%M}</div>{tag}</div>', unsafe_allow_html=True)
-        st.button("View prediction" if done else "Predict this match", key=f"pick_{n}",
-                  on_click=pick_fixture, args=(r["label"], done), width="stretch")
+            f'</div><div class="ko">{r["kickoff"]:%H:%M}</div>'
+            f'{"<div class=doneline>" + tag + "</div>" if tag else ""}</div>', unsafe_allow_html=True)
+        st.button(label, key=f"pick_{n}", on_click=pick_fixture,
+                  args=(r["label"], r["home"], r["away"], r["date"], start), width="stretch")
 
 tab_predict, tab_track = st.tabs(["Predict", "Track record"], key="main_tabs", on_change="rerun")
+
+def _mark(r):
+    if track.find_prediction(r["home"], r["away"], r["date"], RUNS) is not None:
+        return "✓ "
+    j = JOBS.get(jobs.key(r["home"], r["away"], r["date"]))
+    return "⏳ " if j and j["state"] in jobs.ACTIVE else ""
+
 
 def predict_screen(mode):
         home = away = date = None
@@ -456,8 +508,7 @@ def predict_screen(mode):
                 by_label = {r["label"]: r for r in fixtures}
                 label = st.selectbox(
                     "Match", list(by_label), key="match_label",
-                    format_func=lambda l: ("✓ " if track.find_prediction(
-                        by_label[l]["home"], by_label[l]["away"], by_label[l]["date"], RUNS) is not None else "") + l)
+                    format_func=lambda l: _mark(by_label[l]) + l)
                 choice = by_label[label]
                 home, away, date = choice["home"], choice["away"], choice["date"]
                 sub = f"{choice['kickoff']:%a %d %b · %H:%M} UTC"
@@ -475,29 +526,32 @@ def predict_screen(mode):
             # already predicted: show the saved analysis; the match is not predicted a second time
             st.info(f"Already predicted on {existing['created_at'].replace('T', ' ')}. Each match is predicted "
                     "once, so here is the saved analysis.")
-            st.session_state.pop("auto_run", None)  # a queued run must never fire for a predicted match
-            for note in st.session_state.pop("run_notes", []):
-                st.warning(note)
+            _job = JOBS.get(jobs.key(home, away, date))
+            if _job and _job["state"] == "done":
+                for note in _job["notes"]:
+                    st.warning(note)
             show_saved(existing)
         elif home and away:
             st.markdown(matchup_html(home, away, 72, sub), unsafe_allow_html=True)
-            news = st.toggle("Search the web for team news", value=True,
-                             help="Uses Claude's web search on the sites in news_sites.txt. "
-                                  "Slower and costs more, but it is the only source of injury information.")
-            go = st.button("Run prediction", type="primary", disabled=home == away)
-            queued = st.session_state.pop("auto_run", None)  # set by a sidebar "Predict this match" click
-            if queued and mode == "Upcoming fixtures" and queued == st.session_state.get("match_label"):
-                go = True
-            if go:
-                try:
-                    with st.spinner("The agent is researching the fixture (typically 1–3 minutes)…"):
-                        result = run_predict(home, away, date, news)
-                    st.session_state["run_notes"] = result.get("notes", [])
-                    st.session_state["done_toast"] = f"Prediction ready: {home} v {away}"
-                    st.rerun()  # reloads this match as "already predicted", showing the saved analysis
-                except Exception as e:
-                    st.error(f"Prediction failed: {e}")
-                    st.toast(f"Prediction failed for {home} v {away}", icon="⚠️")
+            job = JOBS.get(jobs.key(home, away, date))
+            if job and job["state"] in jobs.ACTIVE:
+                if job["state"] == "queued":
+                    st.info(f"⏳ **Waiting for a free slot.** {jobs.MAX_PARALLEL} predictions run at once; "
+                            "this one starts as soon as another finishes.")
+                else:
+                    st.info(f"⏳ **The agent is researching {home} v {away}** (started {job['started'][11:]}). "
+                            "It usually takes 1 to 3 minutes. You can leave this page open and click other "
+                            "matches in the sidebar: they all run at the same time, and each result appears "
+                            "here when it is ready.")
+            else:
+                if job and job["state"] == "failed":
+                    st.error(f"The last attempt failed: {job['error']}")
+                news = st.toggle("Search the web for team news", value=True,
+                                 help="Uses Claude's web search on the sites in news_sites.txt. "
+                                      "Slower and costs more, but it is the only source of injury information.")
+                if st.button("Try again" if job and job["state"] == "failed" else "Run prediction", type="primary", disabled=home == away):
+                    jobs.start(home, away, date, news)
+                    st.rerun()  # shows the progress card straight away
 
 
 with tab_predict:
@@ -565,3 +619,16 @@ with tab_track:
         if pick is not None:
             st.divider()
             show_saved(RUNS.iloc[pick])
+
+
+if jobs.active_count(JOBS):
+    @st.fragment(run_every=3)
+    def _watch_jobs():
+        """While predictions run, check every 3 seconds and refresh the page when any of them changes state."""
+        if jobs.states(jobs.snapshot()) != jobs.states(JOBS):
+            st.rerun()
+    _watch_jobs()
+
+
+st.markdown(f'<div class="signoff">⚽ Football Prediction Agent · Designed &amp; built by '
+            f'{_html.escape(CREATOR_NAME)} · {dt.date.today().year}</div>', unsafe_allow_html=True)

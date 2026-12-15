@@ -2,7 +2,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-con = duckdb.connect("football.db")
+con = duckdb.connect("football.db", read_only=True)  # read-only: several predictions can load it at once
 
 df = con.execute("""
     SELECT Date, HomeTeam, AwayTeam, FTR,

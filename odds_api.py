@@ -49,8 +49,10 @@ def _read_cache():
 def _write_cache(events, remaining):
     try:
         CACHE_FILE.parent.mkdir(exist_ok=True)
-        CACHE_FILE.write_text(json.dumps({"fetched_at": time.time(), "events": events,
-                                          "remaining": remaining}), encoding="utf-8")
+        tmp = CACHE_FILE.with_suffix(f".{os.getpid()}.tmp")  # write then swap, so a parallel reader never sees half a file
+        tmp.write_text(json.dumps({"fetched_at": time.time(), "events": events,
+                                   "remaining": remaining}), encoding="utf-8")
+        os.replace(tmp, CACHE_FILE)
     except OSError:
         pass  # caching is best-effort
 
