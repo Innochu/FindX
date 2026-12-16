@@ -488,13 +488,6 @@ with st.sidebar:
 
 tab_predict, tab_track = st.tabs(["Predict", "Track record"], key="main_tabs", on_change="rerun")
 
-def _mark(r):
-    if track.find_prediction(r["home"], r["away"], r["date"], RUNS) is not None:
-        return "✓ "
-    j = JOBS.get(jobs.key(r["home"], r["away"], r["date"]))
-    return "⏳ " if j and j["state"] in jobs.ACTIVE else ""
-
-
 def predict_screen(mode):
         home = away = date = None
         sub = ""
@@ -506,9 +499,9 @@ def predict_screen(mode):
                 st.error(f"Could not load fixtures: {e}")
             if fixtures:
                 by_label = {r["label"]: r for r in fixtures}
-                label = st.selectbox(
-                    "Match", list(by_label), key="match_label",
-                    format_func=lambda l: _mark(by_label[l]) + l)
+                # labels must never change: the browser remembers the chosen match by its text, so adding
+                # a mark such as ✓ once it is predicted would jump the page back to the first match
+                label = st.selectbox("Match", list(by_label), key="match_label")
                 choice = by_label[label]
                 home, away, date = choice["home"], choice["away"], choice["date"]
                 sub = f"{choice['kickoff']:%a %d %b · %H:%M} UTC"
