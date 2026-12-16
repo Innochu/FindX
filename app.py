@@ -18,6 +18,7 @@ import streamlit as st
 
 import crests
 import jobs
+import news as clubnews
 import odds_api
 import payouts
 import slip as betslip
@@ -377,6 +378,14 @@ CSS = """<style>
 .hero .byline { display: inline-block; margin-top: 10px; padding: 3px 12px; border-radius: 999px; font-size: 12px;
   background: rgba(0,0,0,.28); border: 1px solid rgba(253,230,138,.55); color: #fef3c7; }
 .hero .byline b { color: #fff; }
+.clubhead { display: flex; align-items: center; gap: 14px; margin: 6px 0 4px; font-size: 22px; font-weight: 800; }
+a.story { display: flex; gap: 14px; align-items: flex-start; padding: 12px 14px; margin-bottom: 10px; border-radius: 12px;
+  border: 1px solid var(--line); background: rgba(0,0,0,.25); text-decoration: none !important; color: inherit !important; }
+a.story:hover { border-color: #22c55e; background: rgba(34,197,94,.10); }
+a.story img { width: 128px; height: 72px; object-fit: cover; border-radius: 8px; flex: none; }
+a.story .h { font-weight: 700; font-size: 15px; line-height: 1.35; color: #fff; }
+a.story .s { font-size: 13px; opacity: .8; margin-top: 3px; }
+a.story .m { font-size: 11px; color: #86efac; margin-top: 5px; }
 .signoff { text-align: center; font-size: 12px; opacity: .7; margin-top: 30px; padding-top: 12px;
   border-top: 1px solid var(--line); }
 </style>"""
@@ -424,6 +433,64 @@ def creator_card():
     return (f'<div class="maker"><div class="face">{face}</div><div>'
             f'<div class="by">Created by</div><div class="who">{_html.escape(CREATOR_NAME)}</div>'
             f'<div class="role">{_html.escape(CREATOR_TITLE)}</div></div></div>')
+
+
+@st.cache_data(ttl=3600, show_spinner="Loading clubs…")
+def league_clubs(code):
+    return clubnews.clubs(code)
+
+
+@st.cache_data(ttl=600, show_spinner="Fetching the latest news…")
+def club_news(code, club_name):
+    club = next(c for c in clubnews.clubs(code) if c["name"] == club_name)
+    return clubnews.fetch(code, club)
+
+
+def club_badge(club, size=56):
+    if (club["logo"] or "").startswith("https://"):
+        return (f'<span class="crest" style="width:{size}px;height:{size}px">'
+                f'<img src="{_html.escape(club["logo"])}" alt=""></span>')
+    return (f'<span class="crest init" style="width:{size}px;height:{size}px;background:{_html.escape(club["color"])};'
+            f'font-size:{size // 3}px">{_html.escape(club["abbr"][:3])}</span>')
+
+
+def news_card(a):
+    """One story. The text comes from other sites, so every value is escaped."""
+    def esc(text):
+        return _html.escape(" ".join(str(text).split()))  # one line: a blank line would break the HTML block
+
+    when = f" · {a['published']:%a %d %b, %H:%M} UTC" if a["published"] else ""
+    img = f'<img src="{esc(a["image"])}" alt="" loading="lazy">' if (a["image"] or "").startswith("https://") else ""
+    return (f'<a class="story" href="{esc(a["link"])}" target="_blank" rel="noopener noreferrer">{img}<div>'
+            f'<div class="h">{esc(a["title"])}</div><div class="s">{esc(a["summary"])}</div>'
+            f'<div class="m">{esc(a["source"])}{when}</div></div></a>')
+
+
+def show_club_news():
+    c1, c2 = st.columns(2)
+    league = c1.selectbox("Choose a league", list(clubnews.LEAGUES), key="news_league")
+    code = clubnews.LEAGUES[league]
+    by_name = {c["name"]: c for c in league_clubs(code)}
+    if not by_name:
+        league_clubs.clear()  # try again next time rather than remembering the failure
+        st.warning("Could not load the clubs for this league right now. Try again in a moment.")
+        return
+    name = c2.selectbox("Choose a club", list(by_name), key=f"news_club_{code}")  # each league keeps its choice
+    st.markdown(f'<div class="clubhead">{club_badge(by_name[name])}<span>{_html.escape(name)}: latest news</span></div>',
+                unsafe_allow_html=True)
+    if st.button("Refresh news"):
+        club_news.clear()
+    items, problems = club_news(code, name)
+    for p in problems:
+        st.warning(f"Could not load one news source. {p}")
+    if not items:
+        st.info(f"No recent headline names {name}.")
+        return
+    # the outer <div> matters: without it Markdown treats the first <a> as inline text and breaks the card apart
+    st.markdown('<div class="stories">' + "".join(news_card(a) for a in items) + "</div>", unsafe_allow_html=True)
+    st.caption(f"{len(items)} recent stories with {name} in the headline, newest first, from Google News, ESPN and "
+               "BBC Sport. Click one to read it on the publisher's site. Browsing news makes no Claude calls and "
+               "uses no odds credits.")
 
 
 # ----------------------------------------------------------------------------- layout
@@ -486,7 +553,8 @@ with st.sidebar:
         st.button(label, key=f"pick_{n}", on_click=pick_fixture,
                   args=(r["label"], r["home"], r["away"], r["date"], start), width="stretch")
 
-tab_predict, tab_track = st.tabs(["Predict", "Track record"], key="main_tabs", on_change="rerun")
+tab_predict, tab_track, tab_news = st.tabs(["Predict", "Track record", "Club news"], key="main_tabs",
+                                           on_change="rerun")
 
 def predict_screen(mode):
         home = away = date = None
@@ -612,6 +680,13 @@ with tab_track:
         if pick is not None:
             st.divider()
             show_saved(RUNS.iloc[pick])
+
+
+with tab_news:
+    for _key in [k for k in st.session_state if str(k).startswith("news_")]:  # keep choices while another tab is open
+        st.session_state[_key] = st.session_state[_key]
+    if tab_news.open:  # fetch only when someone is looking
+        show_club_news()
 
 
 if jobs.active_count(JOBS):

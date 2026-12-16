@@ -25,6 +25,7 @@ Figures in this guide were taken from the project on 15 December 2026. The live 
 | What would come out | Betting-site odds and what ₦500, ₦1,000, ₦3,000 and ₦5,000 would return. |
 | Summary | Bets ticked across matches, combined odds, a stake picker, and a link to Betway. |
 | Track record | Every fixture predicted, the real result, and the agent's score. |
+| Club news | Pick a league, then a club, and read headlines about that club (12 leagues; Google News, ESPN and BBC feeds, no AI cost). |
 
 ---
 
@@ -81,6 +82,7 @@ About 3,000 lines of Python, in five layers.
 | `goals.py` | Expected goals for each side. |
 | `odds_api.py` | Bookmaker odds, cached for 30 minutes to save quota. |
 | `crests.py` | Club badges and colours, cached for 7 days. |
+| `news.py` | Headlines for one club in any of 12 leagues, keeping only those that name it. |
 
 ### Layer 3: The agent
 | File | Job |
