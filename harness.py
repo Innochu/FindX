@@ -2,10 +2,12 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from leagues import LEAGUES
+
 con = duckdb.connect("football.db", read_only=True)  # read-only: several predictions can load it at once
 
-df = con.execute("""
-    SELECT Date, HomeTeam, AwayTeam, FTR,
+all_df = con.execute("""
+    SELECT Div, Date, HomeTeam, AwayTeam, FTR,
            FTHG, FTAG,
            HS, "AS", HST, AST, HC, AC,
            PSCH, PSCD, PSCA
@@ -16,7 +18,15 @@ df = con.execute("""
 con.close()  # df is all anyone needs; don't keep football.db locked for writers
 
 # label: 1 if home win, else 0
-df["home_win"] = (df["FTR"] == "H").astype(int)
+all_df["home_win"] = (all_df["FTR"] == "H").astype(int)
+
+# The model experiments and their published figures are Premier League only.
+df = all_df[all_df["Div"] == "E0"].reset_index(drop=True)
+
+
+def matches(league: str) -> pd.DataFrame:
+    """Every past match in one league (a code from leagues.py), oldest first."""
+    return all_df[all_df["Div"] == LEAGUES[league]["fd"]].reset_index(drop=True)
 
 
 def baseline_predict(home, away, date, history):

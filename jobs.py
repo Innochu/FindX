@@ -18,6 +18,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from team_names import display
+
 ROOT = Path(__file__).parent
 MAX_PARALLEL = max(1, int(os.getenv("MAX_PARALLEL_PREDICTIONS", "4")))
 TIMEOUT_SECONDS = 900
@@ -66,7 +68,7 @@ def start(home: str, away: str, date: str, news: bool = True) -> bool:
     with _lock:
         if _jobs.get(k, {}).get("state") in ACTIVE:
             return False
-        _jobs[k] = {"label": f"{home} v {away}", "state": "queued", "queued": _now(), "started": None,
+        _jobs[k] = {"label": f"{display(home)} v {display(away)}", "state": "queued", "queued": _now(), "started": None,
                     "finished": None, "error": None, "notes": [], "news": news}
     _pool.submit(_work, k, cmd)
     return True

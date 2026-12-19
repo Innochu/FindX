@@ -11,11 +11,14 @@ import base64
 import datetime as dt
 import html as _html
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
+import ask as followup
 import crests
 import jobs
 import news as clubnews
@@ -24,7 +27,8 @@ import payouts
 import slip as betslip
 import goals
 import track
-from team_names import all_teams, resolve_db_name
+from leagues import DEFAULT, LEAGUES
+from team_names import all_teams, display, league_of, resolve_db_name
 
 ROOT = Path(__file__).parent
 
@@ -38,8 +42,8 @@ st.set_page_config(page_title="Football Prediction Agent", page_icon="⚽", layo
 # ----------------------------------------------------------------------------- helpers
 
 @st.cache_data(ttl=1800, show_spinner="Loading upcoming fixtures…")
-def upcoming():
-    events, remaining = odds_api.upcoming_events()
+def upcoming(league):
+    events, remaining = odds_api.upcoming_events(league)
     rows = []
     for ev in events:
         h, a = resolve_db_name(ev["home_team"]), resolve_db_name(ev["away_team"])
@@ -47,9 +51,23 @@ def upcoming():
             continue
         ko = dt.datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00"))
         rows.append({"home": h, "away": a, "kickoff": ko, "date": ko.date().isoformat(),
-                     "label": f"{ko:%a %d %b %H:%M} UTC — {h} v {a}"})
+                     "label": f"{ko:%a %d %b %H:%M} UTC — {display(h)} v {display(a)}"})
     rows.sort(key=lambda r: r["kickoff"])
     return rows, remaining
+
+
+def set_league(widget_key):
+    st.session_state["league"] = st.session_state[widget_key]
+
+
+def league_picker(where, key, label="League"):
+    """The league selector. It appears in the sidebar and on the Predict screen (the sidebar is
+    hidden on phones); both show and change the same choice."""
+    st.session_state.setdefault("league", DEFAULT)
+    st.session_state[key] = st.session_state["league"]
+    where.selectbox(label, list(LEAGUES), format_func=lambda c: LEAGUES[c]["name"], key=key,
+                    on_change=set_league, args=(key,))
+    return st.session_state["league"]
 
 
 def pct(x):
@@ -65,11 +83,11 @@ def _slip():
     return st.session_state["slip"]
 
 
-def toggle_bet(pid, idx):
+def toggle_bet(pid, idx, where):
     """A bet-row tick box changed. One pick per match: ticking a row replaces the earlier pick."""
     slip = _slip()
-    if st.session_state.get(f"leg_{pid}_{idx}"):
-        slip[str(pid)] = {"site": st.session_state.get(f"site_{pid}"), "idx": idx}
+    if st.session_state.get(f"{where}leg_{pid}_{idx}"):
+        slip[str(pid)] = {"site": st.session_state.get(f"{where}site_{pid}"), "idx": idx}
     elif slip.get(str(pid), {}).get("idx") == idx:
         slip.pop(str(pid))
     betslip.save(slip)
@@ -91,6 +109,12 @@ def clear_slip():
     betslip.save(_slip())
 
 
+def cell(column, label, value):
+    """A table cell. Its label shows only on phones, where the header row is hidden."""
+    column.markdown(f'<span class="mlab">{_html.escape(label)}: </span>{_html.escape(str(value))}',
+                    unsafe_allow_html=True)
+
+
 def show_summary():
     """The bet slip: every ticked bet, the combined odds and what each stake would return."""
     legs = betslip.resolve(_slip(), RUNS)
@@ -99,23 +123,25 @@ def show_summary():
         st.info("No bets chosen yet. Open a predicted match, then tick the bets you like in its "
                 "**What would come out** table. They are collected here with the combined odds.")
         return
-    widths = [2.4, 3.4, 1.5, 0.9, 1.4, 1.0, 0.6]
-    for c, h in zip(st.columns(widths), ["Match", "Bet", "Site", "Odds", "Agent's chance", "Result", ""]):
-        c.markdown(f"**{h}**" if h else "")
+    widths = [2.4, 3.2, 1.4, 0.8, 1.3, 1.0, 1.2]
+    with st.container(key="tablehead_slip"):
+        for c, h in zip(st.columns(widths), ["Match", "Bet", "Site", "Odds", "Agent's chance", "Result", ""]):
+            c.markdown(f"**{h}**" if h else "")
     for leg in legs:
-        c = st.columns(widths, vertical_alignment="center")
-        c[0].markdown(f"{leg['match']}  \n:gray[{leg['date']}]")
-        if "missing" in leg:
-            c[1].markdown(f":orange[{leg['missing']}]")
-            c[2].markdown(leg["site"])
-        else:
-            c[1].markdown(leg["bet"])
-            c[2].markdown(leg["site"])
-            c[3].markdown(f"{leg['odds']:.2f}")
-            c[4].markdown("–" if leg["chance"] is None else f"{100 * leg['chance']:.0f}%")
-            c[5].markdown({"Won": "✅ Won", "Lost": "❌ Lost"}.get(leg["result"], "Pending"))
-        c[6].button("✕", key=f"rm_{leg['pid']}", on_click=remove_leg, args=(leg["pid"],),
-                    help="Remove this bet")
+        with st.container(key=f"tablerow_slip_{leg['pid']}"):
+            c = st.columns(widths, vertical_alignment="center")
+            c[0].markdown(f"{leg['match']}  \n:gray[{leg['date']}]")
+            if "missing" in leg:
+                c[1].markdown(f":orange[{leg['missing']}]")
+                c[2].markdown(leg["site"])
+            else:
+                c[1].markdown(leg["bet"])
+                cell(c[2], "Site", leg["site"])
+                cell(c[3], "Odds", f"{leg['odds']:.2f}")
+                cell(c[4], "Chance", "–" if leg["chance"] is None else f"{100 * leg['chance']:.0f}%")
+                c[5].markdown({"Won": "✅ Won", "Lost": "❌ Lost"}.get(leg["result"], "Pending"))
+            c[6].button("✕ Remove", key=f"rm_{leg['pid']}", on_click=remove_leg, args=(leg["pid"],),
+                        help="Remove this bet")
 
     t = betslip.totals(legs)
     if t["n"] == 0:
@@ -186,7 +212,7 @@ def fetch_bet_odds(pid, home, away, date):
     st.rerun()
 
 
-def show_bets(d, home, away):
+def show_bets(d, home, away, where):
     """What a stake would return on common bets, from a betting site's odds (information only)."""
     p = d["prediction"]
     snap, pid, date = d.get("bet_odds"), d["id"], d.get("fixture_date")
@@ -195,11 +221,11 @@ def show_bets(d, home, away):
 
     if snap:
         side = payouts.pick_side(p["home_win_prob"], p["away_win_prob"])
-        team = home if side == "home" else away
+        team = display(home if side == "home" else away)
         sites = payouts.usable_bookmakers(snap, side)
         if sites:
             site = st.selectbox("Betting site", sites, index=payouts.default_bookmaker(sites),
-                                key=f"site_{pid}", on_change=clear_pick, args=(pid,))
+                                key=f"{where}site_{pid}", on_change=clear_pick, args=(pid,))
             bets = payouts.build_bets(snap, site, side, team, p["home_win_prob"], p["draw_prob"],
                                       p["away_win_prob"], p.get("expected_home_goals"),
                                       p.get("expected_away_goals"))
@@ -207,16 +233,22 @@ def show_bets(d, home, away):
             picked = _slip().get(str(pid))
             widths = [0.6, 3.3, 0.8, 1.2, 1.7, 1.7, 1.7, 1.7]
             heads = ["Add"] + list(rows[0].keys())
-            for c, h in zip(st.columns(widths), heads):
-                c.markdown(f"**{h}**")
+            with st.container(key=f"tablehead_{where}{pid}"):
+                for c, h in zip(st.columns(widths), heads):
+                    c.markdown(f"**{h}**")
             for i, row in enumerate(rows):
-                c = st.columns(widths, vertical_alignment="center")
-                # the slip is the single source of truth; widget state is re-derived from it every run
-                st.session_state[f"leg_{pid}_{i}"] = bool(picked and picked["idx"] == i and picked["site"] == site)
-                c[0].checkbox("Add to bet summary", key=f"leg_{pid}_{i}", on_change=toggle_bet,
-                              args=(pid, i), disabled=not upcoming_match, label_visibility="collapsed")
-                for col, val in zip(c[1:], row.values()):
-                    col.markdown(val)
+                with st.container(key=f"tablerow_{where}{pid}_{i}"):
+                    c = st.columns(widths, vertical_alignment="center")
+                    # the slip is the single source of truth; widget state is re-derived from it every run
+                    key = f"{where}leg_{pid}_{i}"
+                    st.session_state[key] = bool(picked and picked["idx"] == i and picked["site"] == site)
+                    c[0].checkbox("Add to bet summary", key=key, on_change=toggle_bet,
+                                  args=(pid, i, where), disabled=not upcoming_match, label_visibility="collapsed")
+                    for col, name, val in zip(c[1:], row.keys(), row.values()):
+                        if name == "Bet":
+                            col.markdown(val)
+                        else:
+                            cell(col, name, val)
             if upcoming_match:
                 st.caption("Tick a bet to add it to the **Summary** (one bet per match; ticking another replaces it).")
             else:
@@ -230,48 +262,93 @@ def show_bets(d, home, away):
                 " and they change.")
         else:
             st.info("No betting site listed all of these markets for this match.")
-        if upcoming_match and st.button("Refresh odds (uses 3 Odds API credits)", key=f"refresh_{pid}"):
+        if upcoming_match and st.button("Refresh odds (uses 3 Odds API credits)", key=f"{where}refresh_{pid}"):
             fetch_bet_odds(pid, d["home"], d["away"], date)
     else:
         st.caption("No betting odds were saved with this prediction.")
-        if upcoming_match and st.button("Load betting odds now (uses 3 Odds API credits)", key=f"load_{pid}"):
+        if upcoming_match and st.button("Load betting odds now (uses 3 Odds API credits)", key=f"{where}load_{pid}"):
             fetch_bet_odds(pid, d["home"], d["away"], date)
     st.caption("For information only. This app never places bets, and betting always carries a risk "
                "of losing your stake, so only stake what you can afford to lose.")
 
 
-def show_result(d, home, away, final=None):
+def show_followups(pid, where):
+    """Ask the agent about a predicted match. Each answer is a paid Claude call, saved with the prediction."""
+    st.markdown("#### 💬 Ask the agent about this match")
+    asked = track.followups(pid)
+    for f in asked:
+        with st.chat_message("user"):
+            st.markdown(f["question"].replace("$", "\\$"))
+        with st.chat_message("assistant"):
+            st.markdown(f["answer"].replace("$", "\\$"))
+            if f["sources"]:
+                st.caption("Sources: " + " · ".join(
+                    f"[{_html.escape(x['title'] or x['url']).replace('[', '(').replace(']', ')')}]({x['url']})"
+                    for x in f["sources"][:5] if x["url"].startswith(("https://", "http://"))))
+    error = st.session_state.pop(f"ask_error_{pid}", None)
+    if error:
+        st.error(error)
+    left = followup.MAX_QUESTIONS_PER_MATCH - len(asked)
+    if left <= 0:
+        st.caption(f"This match has reached its limit of {followup.MAX_QUESTIONS_PER_MATCH} questions.")
+        return
+    with st.form(f"{where}ask_{pid}", clear_on_submit=True, border=False):
+        question = st.text_input("Your question", max_chars=followup.MAX_QUESTION_CHARS,
+                                 placeholder="e.g. Why is the draw so unlikely?", key=f"{where}q_{pid}")
+        search = st.checkbox("Also search the web for newer news (slower, costs more)", key=f"{where}web_{pid}")
+        sent = st.form_submit_button("Ask the agent", type="primary")
+    st.caption(f"Answers explain the football; the agent gives no betting advice. {left} question"
+               f"{'s' if left != 1 else ''} left for this match. Each one is a paid Claude call.")
+    if sent and question.strip():
+        with st.spinner("The agent is thinking…"):
+            cmd = [sys.executable, str(ROOT / "ask.py"), "--id", str(pid), "--json"] + (["--search"] if search else [])
+            try:
+                proc = subprocess.run(cmd, cwd=ROOT, input=question, capture_output=True, text=True,
+                                      encoding="utf-8", timeout=300)
+                lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
+                out = json.loads(lines[-1]) if lines else {"error": (proc.stderr or "No answer came back.")[-600:]}
+            except subprocess.TimeoutExpired:
+                out = {"error": "That took too long. Try again, or ask without the web search."}
+        if "error" in out:
+            st.session_state[f"ask_error_{pid}"] = out["error"]
+        st.rerun()
+
+
+def show_result(d, home, away, final=None, where="p"):
     """Show a prediction. `final` = (home_goals, away_goals) once the match has been played."""
     p = d["prediction"]
+    hn, an = display(home), display(away)  # the names people see; home/away stay as the database knows them
     st.markdown(matchup_html(home, away, 72), unsafe_allow_html=True)
     has_goals = p.get("expected_home_goals") is not None
     if has_goals:
         n_min, n_chance = goals.min_goals(p["expected_home_goals"], p["expected_away_goals"])
     if final is not None:
         hg, ag = final
-        msg = f"**Full time: {home} {hg} – {ag} {away}**"
+        msg = f"**Full time: {hn} {hg} – {ag} {an}**"
         if has_goals:
             msg += (f"  ·  the agent's goals call was **{n_min}+** and the match had {hg + ag}: "
                     f"{'✅ correct' if hg + ag >= n_min else '❌ missed'}")
         st.success(msg)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric(f"{home} win", pct(p["home_win_prob"]))
-    c2.metric("Draw", pct(p["draw_prob"]))
-    c3.metric(f"{away} win", pct(p["away_win_prob"]))
-    c4.metric("Confidence", p["confidence"].capitalize())
+    with st.container(key=f"pairs_odds_{where}{d['id']}"):  # two per row on phones
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric(f"{hn} win", pct(p["home_win_prob"]))
+        c2.metric("Draw", pct(p["draw_prob"]))
+        c3.metric(f"{an} win", pct(p["away_win_prob"]))
+        c4.metric("Confidence", p["confidence"].capitalize())
 
     if has_goals:
-        g1, g2, g3 = st.columns(3)
-        g1.metric(f"{home} likely goals", f"{int(p['expected_home_goals'] + 0.5)}")
-        g2.metric(f"{away} likely goals", f"{int(p['expected_away_goals'] + 0.5)}")
-        g3.metric("Goals in the match", f"{n_min}+", delta=f"{100 * n_chance:.0f}% chance", delta_color="off",
-                  help="At least this many goals in total (both teams together). Most matches have about 2.8.")
+        with st.container(key=f"pairs_goals_{where}{d['id']}"):
+            g1, g2, g3 = st.columns(3)
+            g1.metric(f"{hn} likely goals", f"{int(p['expected_home_goals'] + 0.5)}")
+            g2.metric(f"{an} likely goals", f"{int(p['expected_away_goals'] + 0.5)}")
+            g3.metric("Goals in the match", f"{n_min}+", delta=f"{100 * n_chance:.0f}% chance", delta_color="off",
+                      help="At least this many goals in total (both teams together). Most matches have 2 to 3.")
     else:
         st.caption("Made before goal estimates were added, so this prediction has no goals call.")
 
-    tbl = pd.DataFrame([{"Source": "Agent", home: p["home_win_prob"], "Draw": p["draw_prob"],
-                         away: p["away_win_prob"]}]).set_index("Source")
+    tbl = pd.DataFrame([{"Source": "Agent", hn: p["home_win_prob"], "Draw": p["draw_prob"],
+                         an: p["away_win_prob"]}]).set_index("Source")
     st.dataframe(tbl.style.format("{:.0%}"), width="stretch")
 
     left, right = st.columns(2)
@@ -294,13 +371,14 @@ def show_result(d, home, away, final=None):
         with st.expander(f"{len(d['news_sources'])} web pages consulted"):
             for src in d["news_sources"]:
                 st.markdown(f"- [{src['title'] or src['url']}]({src['url']})")
-    show_bets(d, home, away)
+    show_followups(d["id"], where)
+    show_bets(d, home, away, where)
     when = f"Predicted {d['saved_at'].replace('T', ' ')} · " if d.get("saved_at") else "Saved "
     st.caption(f"{when}as prediction #{d['id']} · model {d['model']} · "
                "A prediction only. No bet is placed and any wagering decision is yours alone.")
 
 
-def show_saved(row):
+def show_saved(row, where="p"):
     """Re-display a stored prediction (row of track.latest_runs) with its full analysis."""
     d = {"prediction": {
             "home_win_prob": row["p_home"], "draw_prob": row["p_draw"], "away_win_prob": row["p_away"],
@@ -316,7 +394,7 @@ def show_saved(row):
     if pd.isna(row["exp_home_goals"]):  # predicted before goal estimates existed: no goals call stored
         d["prediction"]["expected_home_goals"] = d["prediction"]["expected_away_goals"] = None
     final = None if pd.isna(row["outcome"]) else (int(row["home_goals"]), int(row["away_goals"]))
-    show_result(d, row["home"], row["away"], final)
+    show_result(d, row["home"], row["away"], final, where)
 
 
 CSS = """<style>
@@ -386,6 +464,36 @@ a.story img { width: 128px; height: 72px; object-fit: cover; border-radius: 8px;
 a.story .h { font-weight: 700; font-size: 15px; line-height: 1.35; color: #fff; }
 a.story .s { font-size: 13px; opacity: .8; margin-top: 3px; }
 a.story .m { font-size: 11px; color: #86efac; margin-top: 5px; }
+.mlab { display: none; }
+@media (max-width: 640px) {
+  [data-testid="stMainBlockContainer"] { padding-left: .8rem; padding-right: .8rem; }
+  .hero { padding: 14px 16px; border-radius: 14px; }
+  .hero h1 { font-size: 21px; line-height: 1.25; }
+  .hero p { font-size: 12px; }
+  .matchup { gap: 8px; padding: 14px 6px; }
+  .matchup .side { min-width: 0; flex: 1 1 0; }
+  .matchup .tname { font-size: 15px; line-height: 1.25; }
+  .matchup .vsbig { font-size: 17px; flex: 0 0 auto; max-width: 86px; }
+  .clubhead { font-size: 18px; }
+  a.story { gap: 10px; padding: 10px; }
+  a.story img { width: 84px; height: 56px; }
+  a.story .h { font-size: 14px; }
+  a.story .s { display: none; }
+  /* probabilities and goals: two boxes per row instead of one long column */
+  [class*="st-key-pairs_"] [data-testid="stHorizontalBlock"] { flex-direction: row; flex-wrap: wrap; gap: .5rem; }
+  [class*="st-key-pairs_"] [data-testid="stColumn"] { flex: 1 1 calc(50% - .5rem); width: auto; min-width: 0; }
+  /* bet tables: each row becomes a card with labelled values */
+  [class*="st-key-tablehead_"] { display: none; }
+  [class*="st-key-tablerow_"] { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  [class*="st-key-tablerow_"] [data-testid="stHorizontalBlock"] { flex-direction: row; flex-wrap: wrap; gap: .15rem .8rem; }
+  [class*="st-key-tablerow_"] [data-testid="stColumn"] { flex: 1 1 calc(50% - .8rem); width: auto; min-width: 0; }
+  [class*="st-key-tablerow_"] [data-testid="stColumn"]:nth-child(-n+2) { flex-basis: 100%; }
+  [class*="st-key-tablerow_p"] [data-testid="stColumn"]:first-child,
+  [class*="st-key-tablerow_t"] [data-testid="stColumn"]:first-child { flex: 0 0 2rem; }
+  [class*="st-key-tablerow_p"] [data-testid="stColumn"]:nth-child(2),
+  [class*="st-key-tablerow_t"] [data-testid="stColumn"]:nth-child(2) { flex: 1 1 calc(100% - 3rem); font-weight: 700; }
+  .mlab { display: inline; opacity: .65; font-size: 12px; }
+}
 .signoff { text-align: center; font-size: 12px; opacity: .7; margin-top: 30px; padding-top: 12px;
   border-top: 1px solid var(--line); }
 </style>"""
@@ -394,9 +502,9 @@ a.story .m { font-size: 11px; color: #86efac; margin-top: 5px; }
 def matchup_html(home, away, size=64, sub=""):
     esc = _html.escape
     return ('<div class="matchup">'
-            f'<div class="side">{crests.badge_html(home, size)}<div class="tname">{esc(home)}</div></div>'
+            f'<div class="side">{crests.badge_html(home, size)}<div class="tname">{esc(display(home))}</div></div>'
             f'<div class="vsbig">VS<div class="sub">{esc(sub)}</div></div>'
-            f'<div class="side">{crests.badge_html(away, size)}<div class="tname">{esc(away)}</div></div>'
+            f'<div class="side">{crests.badge_html(away, size)}<div class="tname">{esc(display(away))}</div></div>'
             '</div>')
 
 
@@ -404,7 +512,8 @@ def pick_fixture(label, home, away, date, start):
     """Sidebar click: open that match and, if it still needs a prediction, queue it in the background.
     Other predictions already running keep running, so any number of matches can be started."""
     st.session_state["fixture_mode"] = "Upcoming fixtures"
-    st.session_state["match_label"] = label
+    st.session_state["league"] = league_of(home)
+    st.session_state[f"match_label_{league_of(home)}"] = label
     st.session_state["main_tabs"] = "Predict"   # jump to the Predict tab
     if start:
         jobs.start(home, away, date, news=True)
@@ -497,7 +606,8 @@ def show_club_news():
 
 st.markdown(CSS, unsafe_allow_html=True)
 st.markdown('<div class="hero"><h1>⚽ Football Prediction Agent</h1>'
-            '<p>Premier League · Claude agent combining an Elo model, bookmaker odds and web team news. '
+            f'<p>{" · ".join(l["name"] for l in LEAGUES.values())}. Claude agent combining an Elo model, '
+            'bookmaker odds and web team news. '
             'Predictions only; it never places bets.</p>'
             f'<div class="byline">Designed &amp; built by <b>{_html.escape(CREATOR_NAME)}</b></div></div>',
             unsafe_allow_html=True)
@@ -522,8 +632,9 @@ with st.sidebar:
                 '<div class="tag">Predictions only · no bets placed</div></div>', unsafe_allow_html=True)
     st.markdown(creator_card(), unsafe_allow_html=True)
     st.markdown('<div class="week-h">This week</div>', unsafe_allow_html=True)
+    side_league = league_picker(st, "side_league")
     try:
-        week, _ = upcoming()
+        week, _ = upcoming(side_league)
         week = week_fixtures(week)
     except Exception:
         week = []
@@ -557,11 +668,12 @@ tab_predict, tab_track, tab_news = st.tabs(["Predict", "Track record", "Club new
                                            on_change="rerun")
 
 def predict_screen(mode):
+        league = league_picker(st, "main_league")
         home = away = date = None
         sub = ""
         if mode == "Upcoming fixtures":
             try:
-                fixtures, _ = upcoming()
+                fixtures, _ = upcoming(league)
             except Exception as e:
                 fixtures = []
                 st.error(f"Could not load fixtures: {e}")
@@ -569,15 +681,16 @@ def predict_screen(mode):
                 by_label = {r["label"]: r for r in fixtures}
                 # labels must never change: the browser remembers the chosen match by its text, so adding
                 # a mark such as ✓ once it is predicted would jump the page back to the first match
-                label = st.selectbox("Match", list(by_label), key="match_label")
+                label = st.selectbox("Match", list(by_label), key=f"match_label_{league}")
                 choice = by_label[label]
                 home, away, date = choice["home"], choice["away"], choice["date"]
                 sub = f"{choice['kickoff']:%a %d %b · %H:%M} UTC"
         else:
-            names = sorted(t[0] for t in all_teams())
+            names = sorted((t[0] for t in all_teams(league)), key=display)
+            first, second = (names.index("Arsenal"), names.index("Chelsea")) if league == DEFAULT else (0, 1)
             c1, c2, c3 = st.columns(3)
-            home = c1.selectbox("Home team", names, index=names.index("Arsenal"))
-            away = c2.selectbox("Away team", names, index=names.index("Chelsea"))
+            home = c1.selectbox("Home team", names, index=first, format_func=display, key=f"home_{league}")
+            away = c2.selectbox("Away team", names, index=second, format_func=display, key=f"away_{league}")
             date = c3.date_input("Match date", value=dt.date.today() + dt.timedelta(days=3)).isoformat()
             st.caption("Odds only exist for fixtures bookmakers have listed; others get no market data.")
             sub = f"{dt.date.fromisoformat(date):%a %d %b}"
@@ -591,7 +704,7 @@ def predict_screen(mode):
             if _job and _job["state"] == "done":
                 for note in _job["notes"]:
                     st.warning(note)
-            show_saved(existing)
+            show_saved(existing, "p")
         elif home and away:
             st.markdown(matchup_html(home, away, 72, sub), unsafe_allow_html=True)
             job = JOBS.get(jobs.key(home, away, date))
@@ -600,7 +713,7 @@ def predict_screen(mode):
                     st.info(f"⏳ **Waiting for a free slot.** {jobs.MAX_PARALLEL} predictions run at once; "
                             "this one starts as soon as another finishes.")
                 else:
-                    st.info(f"⏳ **The agent is researching {home} v {away}** (started {job['started'][11:]}). "
+                    st.info(f"⏳ **The agent is researching {display(home)} v {display(away)}** (started {job['started'][11:]}). "
                             "It usually takes 1 to 3 minutes. You can leave this page open and click other "
                             "matches in the sidebar: they all run at the same time, and each result appears "
                             "here when it is ready.")
@@ -671,7 +784,7 @@ with tab_track:
         def _opt(i):
             r = RUNS.iloc[i]
             score = "" if pd.isna(r["outcome"]) else f"  ·  full time {int(r['home_goals'])}–{int(r['away_goals'])}"
-            return f"{r['fixture_date']}  {r['home']} v {r['away']}{score}"
+            return f"{r['fixture_date']}  {display(r['home'])} v {display(r['away'])}{score}"
 
         st.markdown("**Open the full analysis for a match** (before or after it has been played)")
         pick = st.selectbox("Match", [None] + list(range(len(RUNS))), index=0, label_visibility="collapsed",
@@ -679,7 +792,7 @@ with tab_track:
                             key="track_pick")
         if pick is not None:
             st.divider()
-            show_saved(RUNS.iloc[pick])
+            show_saved(RUNS.iloc[pick], "t")
 
 
 with tab_news:

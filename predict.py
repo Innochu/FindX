@@ -1,5 +1,5 @@
 """
-Predict one upcoming Premier League fixture with an LLM agent.
+Predict one upcoming fixture (Premier League, La Liga, Serie A, Bundesliga or Ligue 1) with an LLM agent.
 
     python predict.py --home "Man City" --away "Chelsea" --date 2026-12-12 [--verbose]
 
@@ -19,7 +19,7 @@ import anthropic
 import agent
 import goals
 import track
-from team_names import resolve_db_name
+from team_names import league_of, resolve_db_name
 
 
 def _pct(x):
@@ -104,7 +104,10 @@ def main():
     home, away = resolve_db_name(args.home), resolve_db_name(args.away)
     for label, db, raw in (("home", home, args.home), ("away", away, args.away)):
         if not db:
-            fail(f"Unrecognised {label} team '{raw}'. Only English Premier League clubs are supported.")
+            fail(f"Unrecognised {label} team '{raw}'. Supported: Premier League, La Liga, Serie A, Bundesliga, Ligue 1.")
+
+    if league_of(home) != league_of(away):
+        fail(f"{args.home} and {args.away} play in different leagues.")
 
     auth_help = ("No Claude credentials found. Either run `ant auth login`, "
                  "or set ANTHROPIC_API_KEY in .env.")

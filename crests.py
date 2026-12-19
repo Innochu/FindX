@@ -1,5 +1,5 @@
 """
-Club crests and colours for the UI, from ESPN's public teams feed (the same unofficial
+Club crests and colours for the UI, from ESPN's public teams feeds (the same unofficial
 source the results fallback uses). Fetched once and cached for a week in
 .cache/crests.json. The browser loads the crest images from ESPN's CDN; if the feed or
 an image is unavailable the UI falls back to a coloured initials badge.
@@ -11,10 +11,11 @@ import time
 import urllib.request
 from pathlib import Path
 
+from leagues import LEAGUES
 from team_names import resolve_db_name
 
-URL = "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/teams"
-CACHE = Path(__file__).parent / ".cache" / "crests.json"
+URL = "https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/teams"
+CACHE = Path(__file__).parent / ".cache" / "crests_all.json"
 TTL_SECONDS = 7 * 24 * 3600
 
 
@@ -26,10 +27,12 @@ def _load() -> dict:
         except ValueError:
             pass
     try:
-        with urllib.request.urlopen(URL, timeout=15) as r:
-            data = json.loads(r.read())
+        teams = []
+        for league in LEAGUES.values():
+            with urllib.request.urlopen(URL.format(code=league["espn"]), timeout=15) as r:
+                teams += json.loads(r.read())["sports"][0]["leagues"][0]["teams"]
         out = {}
-        for t in data["sports"][0]["leagues"][0]["teams"]:
+        for t in teams:
             t = t["team"]
             name = resolve_db_name(t["displayName"])
             if not name:

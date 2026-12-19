@@ -8,8 +8,9 @@ api_football_id is None until you fill it in. Run
 (needs API_FOOTBALL_KEY in .env) to print the ids, then paste them below.
 """
 import re
+import unicodedata
 
-# (db_name, api_football_name, extra_aliases, api_football_id)
+# Premier League clubs: (db_name, api_football_name, extra_aliases, api_football_id)
 _TEAMS = [
     ("Arsenal", "Arsenal", [], None),
     ("Aston Villa", "Aston Villa", ["villa"], None),
@@ -43,9 +44,54 @@ _TEAMS = [
     ("Wolves", "Wolves", ["wolverhampton", "wolverhampton wanderers"], None),
 ]
 
+# Other leagues: db_name (football-data.co.uk) -> (name shown in the app, spellings used by other sources)
+_OTHER = {
+    "ESP": {
+        "Alaves": ("Alavés", []), "Ath Bilbao": ("Athletic Bilbao", ["Athletic Club"]),
+        "Ath Madrid": ("Atlético Madrid", []), "Barcelona": ("Barcelona", []), "Betis": ("Real Betis", []),
+        "Celta": ("Celta Vigo", []), "Elche": ("Elche", ["Elche CF"]), "Espanol": ("Espanyol", []),
+        "Getafe": ("Getafe", []), "La Coruna": ("Deportivo La Coruña", ["Deportivo"]), "Levante": ("Levante", []),
+        "Malaga": ("Málaga", []), "Osasuna": ("Osasuna", ["CA Osasuna"]), "Real Madrid": ("Real Madrid", []),
+        "Santander": ("Racing Santander", ["Real Racing Club de Santander"]), "Sevilla": ("Sevilla", []),
+        "Sociedad": ("Real Sociedad", []), "Valencia": ("Valencia", []),
+        "Vallecano": ("Rayo Vallecano", []), "Villarreal": ("Villarreal", []),
+    },
+    "ITA": {
+        "Atalanta": ("Atalanta", ["Atalanta BC"]), "Bologna": ("Bologna", []), "Cagliari": ("Cagliari", []),
+        "Como": ("Como", []), "Fiorentina": ("Fiorentina", []), "Frosinone": ("Frosinone", []),
+        "Genoa": ("Genoa", []), "Inter": ("Inter Milan", ["Internazionale"]), "Juventus": ("Juventus", []),
+        "Lazio": ("Lazio", []), "Lecce": ("Lecce", []), "Milan": ("AC Milan", []), "Monza": ("Monza", []),
+        "Napoli": ("Napoli", []), "Parma": ("Parma", []), "Roma": ("Roma", ["AS Roma"]),
+        "Sassuolo": ("Sassuolo", []), "Torino": ("Torino", []), "Udinese": ("Udinese", []),
+        "Venezia": ("Venezia", []),
+    },
+    "GER": {
+        "Augsburg": ("Augsburg", ["FC Augsburg"]), "Bayern Munich": ("Bayern Munich", []),
+        "Dortmund": ("Borussia Dortmund", []), "Ein Frankfurt": ("Eintracht Frankfurt", []),
+        "Elversberg": ("Elversberg", ["SV Elversberg"]), "FC Koln": ("Cologne", ["1. FC Köln", "FC Cologne"]),
+        "Freiburg": ("Freiburg", ["SC Freiburg"]), "Hamburg": ("Hamburg", ["Hamburger SV", "Hamburg SV"]),
+        "Hoffenheim": ("Hoffenheim", ["TSG Hoffenheim"]), "Leverkusen": ("Bayer Leverkusen", []),
+        "M'gladbach": ("Borussia Mönchengladbach", []), "Mainz": ("Mainz", ["FSV Mainz 05"]),
+        "Paderborn": ("Paderborn", ["SC Paderborn", "SC Paderborn 07"]), "RB Leipzig": ("RB Leipzig", []),
+        "Schalke 04": ("Schalke 04", ["FC Schalke 04"]), "Stuttgart": ("Stuttgart", ["VfB Stuttgart"]),
+        "Union Berlin": ("Union Berlin", ["1. FC Union Berlin"]), "Werder Bremen": ("Werder Bremen", []),
+    },
+    "FRA": {
+        "Angers": ("Angers", []), "Auxerre": ("Auxerre", ["AJ Auxerre"]), "Brest": ("Brest", []),
+        "Le Havre": ("Le Havre", ["Le Havre AC"]), "Le Mans": ("Le Mans", ["Le Mans FC"]),
+        "Lens": ("Lens", ["RC Lens"]), "Lille": ("Lille", []), "Lorient": ("Lorient", []), "Lyon": ("Lyon", []),
+        "Marseille": ("Marseille", []), "Monaco": ("Monaco", ["AS Monaco"]), "Nice": ("Nice", []),
+        "Paris FC": ("Paris FC", []), "Paris SG": ("Paris Saint-Germain", ["Paris Saint Germain", "PSG"]),
+        "Rennes": ("Rennes", ["Stade Rennais"]), "Strasbourg": ("Strasbourg", []),
+        "Toulouse": ("Toulouse", []), "Troyes": ("Troyes", []),
+    },
+}
+
 
 def _norm(s: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", s.lower())
+    """Lower case, no accents or punctuation: 'Atlético Madrid' -> 'atleticomadrid'."""
+    plain = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]", "", plain.lower())
 
 
 _INDEX = {}
@@ -54,6 +100,15 @@ for _db, _api, _aliases, _id in _TEAMS:
         _INDEX[_norm(_name)] = _db
 
 _BY_DB = {db: (api, tid) for db, api, _a, tid in _TEAMS}
+_LEAGUE = {db: "ENG" for db, *_ in _TEAMS}
+_DISPLAY = {}
+for _code, _clubs in _OTHER.items():
+    for _db, (_shown, _aliases) in _clubs.items():
+        for _name in [_db, _shown, *_aliases]:
+            _INDEX[_norm(_name)] = _db
+        _BY_DB[_db] = (_shown, None)
+        _LEAGUE[_db] = _code
+        _DISPLAY[_db] = _shown
 
 
 def resolve_db_name(user_input: str):
@@ -72,6 +127,16 @@ def resolve_api_id(user_input: str):
     return _BY_DB[db][1] if db else None
 
 
-def all_teams():
-    """[(db_name, api_football_name, api_football_id), ...]"""
-    return [(db, api, tid) for db, api, _a, tid in _TEAMS]
+def league_of(db_name: str):
+    """League code (see leagues.py) for a club, or None if unknown."""
+    return _LEAGUE.get(db_name)
+
+
+def display(db_name: str) -> str:
+    """The name to show people, e.g. 'Ath Madrid' -> 'Atlético Madrid'. Premier League names are unchanged."""
+    return _DISPLAY.get(db_name, db_name)
+
+
+def all_teams(league: str = None):
+    """[(db_name, api_football_name, api_football_id), ...], optionally for one league."""
+    return [(db, api, tid) for db, (api, tid) in _BY_DB.items() if league is None or _LEAGUE[db] == league]

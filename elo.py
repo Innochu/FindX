@@ -1,5 +1,6 @@
 import numpy as np
-from harness import df, log_loss, brier, reliability
+from harness import all_df, df, log_loss, brier, matches, reliability
+from team_names import league_of
 
 
 def elo_prob(rh, ra, home_adv=60, draw_scale=0.28, draw_floor=0.0):
@@ -86,8 +87,9 @@ TUNED_DRAW_FLOOR = 0.08
 
 
 def latest_ratings(k=TUNED_K, home_adv=TUNED_HOME_ADV, draw_scale=0.28):
-    """Final ratings dict after replaying every game in the database."""
-    _, ratings = run_elo(df, k=k, home_adv=home_adv, draw_scale=draw_scale)
+    """Final ratings dict after replaying every game in the database. Clubs only ever meet others in
+    their own league here, so one pass over all leagues gives the same numbers as one pass each."""
+    _, ratings = run_elo(all_df, k=k, home_adv=home_adv, draw_scale=draw_scale)
     return ratings
 
 
@@ -112,7 +114,7 @@ def predict_fixture(home_team, away_team, ratings=None,
         "p_away": round(float(p_away), 4),
         "home_is_default_rating": home_team not in ratings,
         "away_is_default_rating": away_team not in ratings,
-        "ratings_through": str(df["Date"].max())[:10],
+        "ratings_through": str(matches(league_of(home_team) or "ENG")["Date"].max())[:10],
     }
 
 

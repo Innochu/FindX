@@ -25,6 +25,9 @@ import numpy as np
 import goals
 import pandas as pd
 
+from leagues import LEAGUES
+from team_names import display, league_of
+
 ROOT = Path(__file__).parent
 DB = ROOT / "predictions.db"
 FOOTBALL_DB = ROOT / "football.db"
@@ -90,6 +93,34 @@ def save_bet_odds(prediction_id: int, snapshot: dict) -> None:
         c.execute("UPDATE predictions SET bet_odds=? WHERE id=?", (json.dumps(snapshot), prediction_id))
 
 
+_FOLLOWUPS = """
+CREATE TABLE IF NOT EXISTS followups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prediction_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    question TEXT NOT NULL, answer TEXT NOT NULL, sources TEXT
+)
+"""
+
+
+def save_followup(prediction_id: int, question: str, answer: str, sources: list) -> None:
+    with _conn() as c:
+        c.execute(_FOLLOWUPS)
+        c.execute("INSERT INTO followups (prediction_id, created_at, question, answer, sources) VALUES (?,?,?,?,?)",
+                  (prediction_id, dt.datetime.now().isoformat(timespec="seconds"), question, answer,
+                   json.dumps(sources)))
+
+
+def followups(prediction_id: int) -> list:
+    """Questions already asked about a prediction, oldest first."""
+    with _conn() as c:
+        c.execute(_FOLLOWUPS)
+        rows = c.execute("SELECT question, answer, sources, created_at FROM followups WHERE prediction_id=? "
+                         "ORDER BY id", (prediction_id,)).fetchall()
+    return [{"question": r["question"], "answer": r["answer"], "sources": json.loads(r["sources"] or "[]"),
+             "created_at": r["created_at"]} for r in rows]
+
+
 def load_predictions() -> pd.DataFrame:
     with _conn() as c:
         return pd.read_sql_query("SELECT * FROM predictions ORDER BY id DESC", c)
@@ -103,51 +134,61 @@ def _season_code(today: dt.date) -> str:
 
 
 def download_latest_results() -> str:
-    """Replace the current season's CSV with the latest from football-data.co.uk and
+    """Replace each league's current-season CSV with the latest from football-data.co.uk and
     rebuild football.db. Returns a short status string."""
-    code = _season_code(dt.date.today())
-    url = f"https://www.football-data.co.uk/mmz4281/{code}/E0.csv"
-    dest = ROOT / "data" / f"E0_{code}.csv"
-    with urllib.request.urlopen(url, timeout=30) as r:
-        body = r.read()
-    if b"HomeTeam" not in body[:2000]:
-        raise RuntimeError("Downloaded file does not look like a results CSV; not replacing data.")
-    with tempfile.NamedTemporaryFile(delete=False, dir=dest.parent, suffix=".tmp") as t:
-        t.write(body)
-    os.replace(t.name, dest)
+    season = _season_code(dt.date.today())
+    updated, failed = [], []
+    for league in LEAGUES.values():
+        url = f"https://www.football-data.co.uk/mmz4281/{season}/{league['fd']}.csv"
+        dest = ROOT / "data" / f"{league['fd']}_{season}.csv"
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                body = r.read()
+            if b"HomeTeam" not in body[:2000]:
+                raise RuntimeError("not a results CSV; keeping the old file")
+            with tempfile.NamedTemporaryFile(delete=False, dir=dest.parent, suffix=".tmp") as t:
+                t.write(body)
+            os.replace(t.name, dest)
+            updated.append(league["name"])
+        except Exception as e:  # noqa: BLE001 - one league failing must not block the others
+            failed.append(f"{league['name']} ({e})")
+    if not updated:
+        raise RuntimeError("could not download results: " + "; ".join(failed))
     subprocess.run([sys.executable, str(ROOT / "explore.py")], cwd=ROOT, check=True,
                    capture_output=True, text=True)
-    return f"updated {dest.name} ({len(body) // 1024} KB) and rebuilt football.db"
+    msg = f"updated results for {len(updated)} leagues and rebuilt football.db"
+    return msg + (f" (not updated: {'; '.join(failed)})" if failed else "")
 
 
 def _match_results():
+    """Every past result, with its league's football-data code in Div."""
     import duckdb
     con = duckdb.connect(str(FOOTBALL_DB), read_only=True)
     try:
         return con.execute(
-            "SELECT strftime(Date, '%Y-%m-%d') AS d, HomeTeam, AwayTeam, FTHG, FTAG, FTR FROM matches"
+            "SELECT Div, strftime(Date, '%Y-%m-%d') AS d, HomeTeam, AwayTeam, FTHG, FTAG, FTR FROM matches"
         ).df()
     finally:
         con.close()
 
 
-ESPN_URL = "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard"
+ESPN_URL = "https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/scoreboard"
 
 
 def _outcome(hg: int, ag: int) -> str:
     return "H" if hg > ag else "A" if hg < ag else "D"
 
 
-def fetch_espn_results(days) -> list:
+def fetch_espn_results(days, league: str = "ENG") -> list:
     """
-    Finished Premier League matches on the given dates from ESPN's public (unofficial)
+    Finished matches in one league on the given dates from ESPN's public (unofficial)
     scoreboard feed, one request per date (the feed rejects date ranges). Only matches
     marked full time are returned.
     """
     from team_names import resolve_db_name
     out = []
     for day in sorted(set(days)):
-        url = f"{ESPN_URL}?dates={day:%Y%m%d}"
+        url = f"{ESPN_URL.format(code=LEAGUES[league]['espn'])}?dates={day:%Y%m%d}"
         with urllib.request.urlopen(url, timeout=20) as r:
             data = json.loads(r.read())
         for ev in data.get("events", []):
@@ -198,13 +239,14 @@ def settle() -> dict:
         todo = c.execute("SELECT id, home, away, fixture_date FROM predictions "
                          "WHERE outcome IS NULL AND fixture_date <= ?", (today.isoformat(),)).fetchall()
         if todo:
-            dates = {dt.date.fromisoformat(r["fixture_date"]) for r in todo}
-            dates |= {d + dt.timedelta(days=1) for d in dates}  # late kickoffs / time zones
-            try:
-                finished = fetch_espn_results(list(dates)[:20])
-            except Exception as e:  # fallback is best-effort; never break the update
-                counts["fallback_error"] = str(e)
-                finished = []
+            finished = []
+            for league in sorted({league_of(r["home"]) for r in todo} - {None}):
+                dates = {dt.date.fromisoformat(r["fixture_date"]) for r in todo if league_of(r["home"]) == league}
+                dates |= {d + dt.timedelta(days=1) for d in dates}  # late kickoffs / time zones
+                try:
+                    finished += fetch_espn_results(sorted(dates, reverse=True)[:20], league)
+                except Exception as e:  # fallback is best-effort; never break the update
+                    counts["fallback_error"] = str(e)
             for row in todo:
                 want = dt.date.fromisoformat(row["fixture_date"])
                 for m in finished:
@@ -272,7 +314,8 @@ def scorecard() -> dict:
         actual = (g["home_goals"] + g["away_goals"]).values
         pred = (g["exp_home_goals"] + g["exp_away_goals"]).values
         hist = _match_results()
-        base = float((hist["FTHG"] + hist["FTAG"]).mean())
+        by_div = (hist["FTHG"] + hist["FTAG"]).groupby(hist["Div"]).mean()  # each league's own average
+        base = g["home"].map(lambda t: by_div[LEAGUES[league_of(t) or "ENG"]["fd"]]).values
         out["goals"] = {"n": len(g), "mae_total": float(np.mean(np.abs(pred - actual))),
                         "baseline_mae_total": float(np.mean(np.abs(base - actual))),
                         "mean_predicted_total": float(pred.mean()), "mean_actual_total": float(actual.mean())}
@@ -357,7 +400,8 @@ def fixture_view() -> pd.DataFrame:
 
     view = pd.DataFrame({
         "Date": df["fixture_date"],
-        "Match": df["home"] + " v " + df["away"],
+        "League": [LEAGUES[league_of(t) or "ENG"]["name"] for t in df["home"]],
+        "Match": df["home"].map(display) + " v " + df["away"].map(display),
         "Agent (H / D / A)": [_hda(*r) for r in df[["p_home", "p_draw", "p_away"]].values],
         "Likely goals (H–A)": [("–" if pd.isna(h) else f"{_whole(h)} – {_whole(a)}")
                         for h, a in zip(df["exp_home_goals"], df["exp_away_goals"])],

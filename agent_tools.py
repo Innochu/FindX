@@ -13,13 +13,13 @@ import api_football
 import elo
 import goals
 import odds_api
-from harness import df
-from team_names import resolve_api_id, resolve_db_name
+from harness import matches
+from team_names import league_of, resolve_api_id, resolve_db_name
 
 
-@functools.lru_cache(maxsize=1)
-def _goals_model():
-    return goals.GoalsModel(df)
+@functools.lru_cache(maxsize=None)
+def _goals_model(league):
+    return goals.GoalsModel(matches(league))  # scoring rates differ by league, so one model each
 
 
 @functools.lru_cache(maxsize=1)
@@ -28,7 +28,7 @@ def _ratings():
 
 
 def _unknown_team(name: str) -> str:
-    return json.dumps({"error": f"Team '{name}' is not recognised (EPL clubs only in v1)."})
+    return json.dumps({"error": f"Team '{name}' is not recognised (supported: Premier League, La Liga, Serie A, Bundesliga, Ligue 1)."})
 
 
 @beta_tool
@@ -155,6 +155,7 @@ def get_head_to_head(home_team: str, away_team: str, n: int = 5) -> str:
         return _unknown_team(home_team)
     if not a:
         return _unknown_team(away_team)
+    df = matches(league_of(h))
     m = df[((df["HomeTeam"] == h) & (df["AwayTeam"] == a)) |
            ((df["HomeTeam"] == a) & (df["AwayTeam"] == h))].sort_values("Date").tail(max(1, min(n, 10)))
     meetings = [{"date": str(r["Date"])[:10], "home": r["HomeTeam"], "away": r["AwayTeam"],
@@ -181,7 +182,7 @@ def get_goals_estimate(home_team: str, away_team: str) -> str:
     if not a:
         return _unknown_team(away_team)
     try:
-        gm = _goals_model()
+        gm = _goals_model(league_of(h))
         lam_h, lam_a = gm.expected(h, a)
         ph, pd_, pa, (sh, sa) = goals.scoreline_probs(lam_h, lam_a)
     except Exception as e:  # noqa: BLE001

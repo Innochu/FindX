@@ -16,6 +16,7 @@ from pathlib import Path
 import pandas as pd
 
 import payouts
+from team_names import display
 
 SLIP_FILE = Path(__file__).parent / ".cache" / "slip.json"
 BET_ROWS = 5  # rows in payouts.build_bets
@@ -58,7 +59,7 @@ def resolve(slip: dict, runs: pd.DataFrame) -> list:
         if rows.empty:
             continue
         r = rows.iloc[0]
-        leg = {"pid": pid, "match": f"{r['home']} v {r['away']}", "date": r["fixture_date"],
+        leg = {"pid": pid, "match": f"{display(r['home'])} v {display(r['away'])}", "date": r["fixture_date"],
                "site": entry["site"], "idx": entry["idx"]}
         snap = json.loads(r["bet_odds"]) if isinstance(r["bet_odds"], str) else None
         side = payouts.pick_side(r["p_home"], r["p_away"])
@@ -67,7 +68,7 @@ def resolve(slip: dict, runs: pd.DataFrame) -> list:
             legs.append(leg)
             continue
         eh, ea = (None, None) if pd.isna(r["exp_home_goals"]) else (r["exp_home_goals"], r["exp_away_goals"])
-        team = r["home"] if side == "home" else r["away"]
+        team = display(r["home"] if side == "home" else r["away"])
         b = payouts.build_bets(snap, entry["site"], side, team, r["p_home"], r["p_draw"], r["p_away"], eh, ea)[entry["idx"]]
         leg.update(bet=b["bet"] + (" (est.)" if b["estimate"] else ""), odds=b["odds"], chance=b["chance"],
                    estimate=b["estimate"])

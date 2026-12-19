@@ -2,16 +2,18 @@
 # One domain per line; lines starting with # are ignored.
 # Delete every domain to let the agent search the whole web (less reliable).
 # Rule of thumb: keep reputable outlets and official club sites; avoid rumour sites.
-
-skysports.com
-premierleague.com
-espn.com
-premierinjuries.com
-
 # Blocked: these outlets refuse Anthropic's crawler, so the search API rejects them:
-# bbc.co.uk, theguardian.com, telegraph.co.uk, independent.co.uk
-
+# bbc.co.uk, theguardian.com, telegraph.co.uk, independent.co.uk, marca.com, as.com
 # Official club sites
+# Sites above the first [heading] or under [ALL] are used for every league.
+
+[ALL]
+skysports.com
+espn.com
+
+[ENG]
+premierleague.com
+premierinjuries.com
 arsenal.com
 avfc.co.uk
 afcb.co.uk
@@ -28,3 +30,22 @@ manutd.com
 nufc.co.uk
 nottinghamforest.co.uk
 tottenhamhotspur.com
+
+[ESP]
+laliga.com
+football-espana.net
+
+[ITA]
+legaseriea.it
+football-italia.net
+gazzetta.it
+
+[GER]
+bundesliga.com
+kicker.de
+bulinews.com
+
+[FRA]
+ligue1.com
+lequipe.fr
+getfootballnewsfrance.com
